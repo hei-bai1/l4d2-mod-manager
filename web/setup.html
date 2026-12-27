@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="manager-token" content="__MANAGER_TOKEN__">
+  <title>首次使用配置 · L4D2 模组管理器</title>
+  <link rel="stylesheet" href="/setup.css">
+</head>
+<body>
+  <main class="setup-shell">
+    <header class="setup-brand"><span class="setup-logo">4</span><div><p>L4D2 MOD DECK · FIRST RUN</p><h1>首次使用配置</h1></div></header>
+    <p class="setup-lead">这个管理器是本地工具。只需要告诉它你的《求生之路2》游戏目录；不会上传文件，也不会改动游戏内容。配置完成后就可以浏览/下载模组、自动分类、管理方案和做崩溃排查。</p>
+    <section class="setup-card">
+      <div class="setup-step"><span>01</span><div><h2>找到你的 L4D2 游戏根目录</h2><p>应包含 <code>left4dead2</code> 文件夹，例如 <code>D:\SteamLibrary\steamapps\common\Left 4 Dead 2</code>。</p></div></div>
+      <div class="setup-field"><label for="setupGameRoot">游戏根目录（绝对路径）</label><input id="setupGameRoot" type="text" spellcheck="false" autocomplete="off" placeholder="自动检测中，或粘贴你的游戏根目录"><div class="setup-inline"><button type="button" id="setupDetectBtn" class="btn-soft">重新自动检测</button><span id="setupDetectedNote"></span></div></div>
+      <details class="setup-advanced"><summary>自定义方案库 / 收件目录（可选，首次也可用默认值）</summary>
+        <div class="setup-field"><label for="setupLibraryRoot">模组方案库目录</label><input id="setupLibraryRoot" type="text" spellcheck="false" autocomplete="off"><small>留空则使用游戏目录下的 <code>L4D2模组方案库</code>。以后存放分类后的模组。</small></div>
+        <div class="setup-field"><label for="setupInboxPath">下载 / 新模组收件目录</label><input id="setupInboxPath" type="text" spellcheck="false" autocomplete="off"><small>留空则使用游戏目录下的 <code>L4D2新模组待导入</code>。下载、本地导入先放这里，再由自动整理分类。</small></div>
+      </details>
+      <div class="setup-step second"><span>02</span><div><h2>初始化空白管理器</h2><p>会创建通用底座空方案、方案库目录和收件目录。以后下载或本地扫描导入的新模组，无冲突进通用，有冲突按兼容方案分类或自动生成新方案。</p></div></div>
+      <ul class="setup-checks"><li>本程序使用本地 Python 标准库，无需安装第三方包。</li><li>可选功能：Steam 全站搜索需要你自己的 Steam Web API Key；工坊评分/评论读取需要本机 Edge 或 Chrome；翻译需要联网。</li><li>本包不包含提供者的密钥、历史、方案库或个人模组。</li></ul>
+      <div id="setupError" class="setup-error" hidden></div>
+      <div class="setup-actions"><button type="button" id="setupInitBtn" class="btn-main">初始化并进入管理器</button><span id="setupWorking"></span></div>
+    </section>
+    <footer>本地安全模式 · 仅操作你明确指定的文件夹 · <span id="setupVersion"></span></footer>
+  </main>
+  <script src="/setup.js"></script>
+</body>
+</html>

@@ -1,0 +1,29 @@
+# Local runtime state, credentials and personal data
+/catalog.json
+/analysis_cache.json
+/storage_settings.json
+/diagnostics_state.json
+/history.jsonl
+/session.token
+/workshop_config.json
+/workshop_cache.json
+/workshop_details_cache.json
+/workshop_search_cache.json
+/workshop_translation_cache.json
+
+# The source-workspace launcher points at this PC's Python runtime.
+# The portable launcher is shipped in GitHub Releases instead.
+/启动模组管理器.cmd
+
+# Python bytecode and transient test/browser artifacts
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.edge-*/
+.ui_*
+ui-v*.png
+*.tmp
+
+# Locally staged portable runtime or release archives
+/runtime/
+*.zip

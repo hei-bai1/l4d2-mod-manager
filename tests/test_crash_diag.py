@@ -1,0 +1,206 @@
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from crash_diag import CrashDiagnostics, classify_text, inspect_minidump  # noqa: E402
+
+
+def make_state(active_key="A", mode="active"):
+    universal = [
+        {"id": "u-particles", "title": "Ultra Particle FX", "vpk_filename": "u-particles.vpk", "active": mode == "active"},
+        {"id": "u-ak47", "title": "AK47 Skin Pack", "vpk_filename": "u-ak47.vpk", "active": mode == "active"},
+    ]
+    theme = [
+        {"id": "a-model", "title": "Weapon Material Pack", "vpk_filename": "a-model.vpk", "active": mode == "active" and active_key == "A"},
+        {"id": "a-map", "title": "Custom Map Alpha", "vpk_filename": "a-map.vpk", "active": mode == "active" and active_key == "A"},
+    ]
+    schemes = [
+        {"key": "通用", "mods": universal, "status": "active" if mode == "active" else "inactive"},
+        {"key": "A", "mods": theme, "status": "active" if active_key == "A" and mode == "active" else "inactive"},
+    ]
+    active_vpks = sum(1 for s in schemes for m in s["mods"] if m["active"])
+    return {"app_id": "l4d2-mod-manager", "mode": mode if active_vpks or mode == "off" else "mixed",
+            "active_key": active_key if active_vpks else None, "base_key": "通用", "active_vpk_count": active_vpks,
+            "game_running": False, "blocking": False, "schemes": schemes}
+
+
+class CrashDiagnosticsTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.game = self.root / "game"
+        (self.game / "left4dead2").mkdir(parents=True)
+        manager = self.root / "manager"
+        manager.mkdir()
+        catalog = {"schemes": [
+            {"key": "通用", "mods": [
+                {"id": "u-particles", "title": "Ultra Particle FX", "vpk_filename": "u-particles.vpk",
+                 "files": [{"kind": "vpk", "sha256": "sha-particle"}]},
+                {"id": "u-ak47", "title": "AK47 Skin Pack", "vpk_filename": "u-ak47.vpk",
+                 "files": [{"kind": "vpk", "sha256": "sha-ak"}]},
+            ]},
+            {"key": "A", "mods": [
+                {"id": "a-model", "title": "Weapon Material Pack", "vpk_filename": "a-model.vpk",
+                 "files": [{"kind": "vpk", "sha256": "sha-model"}]},
+                {"id": "a-map", "title": "Custom Map Alpha", "vpk_filename": "a-map.vpk",
+                 "files": [{"kind": "vpk", "sha256": "sha-map"}]},
+            ]},
+        ]}
+        cache = {"vpk": {
+            "sha-particle": {"entries": {"particles/test.pcf": {}, "materials/a.vmt": {}}},
+            "sha-ak": {"entries": {"models/weapons/ak.mdl": {}, "materials/ak.vmt": {}, "sound/ak.wav": {}}},
+            "sha-model": {"entries": {"models/weapons/huge.mdl": {}, "models/weapons/huge.vtx": {}, "models/weapons/huge.vvd": {}, "materials/many/a.vmt": {}, "materials/many/a.vtf": {}}},
+            "sha-map": {"entries": {"maps/custom.bsp": {}, "scripts/vscripts/map.nut": {}, "materials/map/a.vmt": {}}},
+        }}
+        (manager / "catalog.json").write_text(json.dumps(catalog), encoding="utf-8")
+        (manager / "cache.json").write_text(json.dumps(cache), encoding="utf-8")
+        (self.game / "left4dead2" / "addonlist.txt").write_text(
+            '"AddonList"\n{\n\t"u-particles.vpk"\t\t"1"\n\t"u-ak47.vpk"\t\t"0"\n\t"a-model.vpk"\t\t"1"\n\t"a-map.vpk"\t\t"1"\n}\n', encoding="utf-8")
+        self.diag = CrashDiagnostics(self.game, manager, manager / "catalog.json", manager / "cache.json", event_provider=lambda: [])
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_config_baseline_records_only_changes(self):
+        state = make_state()
+        first = self.diag.observe(state)
+        self.assertTrue(first["recorded"])
+        self.assertFalse(self.diag.observe(state)["recorded"])
+        self.assertEqual(len(self.diag.data["configs"]), 1)
+        off = self.diag.observe(make_state(mode="off", active_key=None))
+        self.assertTrue(off["recorded"])
+        self.assertEqual(len(self.diag.data["configs"]), 2)
+        self.assertTrue((self.root / "manager" / "diagnostics_state.json").exists())
+
+    def test_empty_evidence_never_invents_suspects_and_finds_addonlist_mismatch(self):
+        report = self.diag.diagnose(make_state(), "")
+        self.assertEqual(report["evidence"]["quality"], "none")
+        self.assertEqual(report["evidence"]["suspects"], [])
+        self.assertEqual(report["addonlist"]["disabled_count"], 1)
+        self.assertEqual(report["addonlist"]["disabled"][0]["id"], "u-ak47")
+        self.assertEqual(report["config"]["effective_vpk_count"], 3)
+        self.assertEqual(report["recommended_id"], "all_off")
+        self.assertTrue(any("启用状态不一致" in w for w in report["warnings"]))
+        self.assertEqual([r["id"] for r in report["recommendations"]], ["base_only", "all_off"])
+
+    def test_named_mod_is_strong_evidence(self):
+        report = self.diag.diagnose(make_state(), "Failed to load addon: a-model.vpk (missing material)")
+        self.assertEqual(report["evidence"]["quality"], "strong")
+        self.assertEqual(report["evidence"]["category"], "named_in_error")
+        self.assertEqual([s["id"] for s in report["evidence"]["suspects"]], ["a-model"])
+        self.assertEqual(report["evidence"]["suspects"][0]["scheme"], "A")
+        self.assertFalse(any(s["id"] == "u-ak47" for s in report["evidence"]["suspects"]))
+
+    def test_entity_overflow_is_only_heuristic_resource_ranking(self):
+        report = self.diag.diagnose(make_state(), "ED_Alloc: no free edicts")
+        ev = report["evidence"]
+        self.assertEqual(ev["quality"], "heuristic")
+        self.assertEqual(ev["category"], "entity_overflow")
+        self.assertTrue(any(s["id"] == "u-particles" for s in ev["suspects"]))
+        self.assertFalse(any(s["id"] == "u-ak47" for s in ev["suspects"]))
+        self.assertTrue(all(s["confidence"] == "heuristic" for s in ev["suspects"]))
+        self.assertEqual(ev["suspects"][0]["reasons"][0].split(" ")[0], "1")
+        self.assertIn("不是已证实", ev["summary"])
+
+    def test_generic_assert_does_not_rank_mods(self):
+        report = self.diag.diagnose(make_state(), "Assertion Failed: something broke")
+        self.assertEqual(report["evidence"]["category"], "generic_assert")
+        self.assertEqual(report["evidence"]["suspects"], [])
+        self.assertEqual(report["recommended_id"], "all_off")
+
+    def test_old_dump_is_flagged_as_before_current_baseline(self):
+        old = self.game / "left4dead2_assert_20200101000000_1.mdmp"
+        old.write_bytes(b"MDMP" + b"\0" * 60)
+        zero = self.game / "left4dead2_assert_20261227165428_1.mdmp"
+        zero.write_bytes(b"")
+        report = self.diag.diagnose(make_state(), "")
+        latest = report["dumps"]["latest"]
+        self.assertEqual(latest["name"], old.name)
+        self.assertEqual(latest["config_link"], "before_baseline")
+        self.assertFalse(latest["readable"])
+        self.assertEqual(report["dumps"]["failed_count"], 1)
+        self.assertTrue(any("早于本排查功能" in w for w in report["warnings"]))
+
+    def test_classifier_and_malformed_dump_are_safe(self):
+        self.assertEqual(classify_text("SV_WriteDelta: overflow")["id"], "network_desync")
+        self.assertEqual(classify_text("d3d9 device lost")["id"], "graphics_failure")
+        self.assertIsNone(classify_text("这里只是普通的聊天文本"))
+        bad = self.root / "bad.mdmp"
+        bad.write_bytes(b"not a dump" * 10)
+        result = inspect_minidump(bad)
+        self.assertFalse(result["readable"])
+        self.assertIn("MDMP", result["note"])
+
+    def test_local_console_log_is_found_and_auto_analyzed(self):
+        game_log = self.game / "left4dead2" / "console.log"
+        game_log.write_text("loading map...\\nED_Alloc: no free edicts\\n", encoding="utf-8")
+        report = self.diag.diagnose(make_state(), "")
+        auto = report["auto_scan"]
+        self.assertTrue(auto["used"])
+        self.assertEqual(auto["selected_id"], f"file:{game_log.resolve()}")
+        self.assertEqual(report["text_source"], "auto")
+        selected = next(item for item in auto["items"] if item["selected"])
+        self.assertEqual(selected["source"], "local_log")
+        self.assertEqual(selected["kind"], "error_log")
+        self.assertIn("ED_Alloc", selected["text"])
+        self.assertEqual(report["evidence"]["category"], "entity_overflow")
+        self.assertTrue(any("已自动采用本机证据" in warning for warning in report["warnings"]))
+
+    def test_manual_pasted_or_imported_text_stays_priority_over_auto(self):
+        game_log = self.game / "left4dead2" / "console.log"
+        game_log.write_text("ED_Alloc: no free edicts", encoding="utf-8")
+        report = self.diag.diagnose(make_state(), "Failed to load addon: a-model.vpk")
+        self.assertEqual(report["text_source"], "manual")
+        self.assertFalse(report["auto_scan"]["used"])
+        self.assertEqual(report["evidence"]["quality"], "strong")
+        self.assertEqual(report["evidence"]["suspects"][0]["id"], "a-model")
+
+    def test_resource_leak_monitor_is_listed_but_not_treated_as_crash(self):
+        provider = lambda: [{"time": "2026-12-26T15:08:16", "id": 1001, "provider": "Windows Error Reporting",
+                             "message": "Event Name: RADAR_PRE_LEAK_WOW64 · P1: left4dead2.exe"}]
+        diag = CrashDiagnostics(self.game, self.root / "manager", self.root / "manager" / "catalog.json",
+                                self.root / "manager" / "cache.json", event_provider=provider)
+        report = diag.diagnose(make_state(), "")
+        auto = report["auto_scan"]
+        self.assertEqual(len(auto["items"]), 1)
+        self.assertFalse(auto["items"][0]["eligible"])
+        self.assertEqual(auto["items"][0]["kind"], "resource_leak")
+        self.assertFalse(auto["used"])
+        self.assertIsNone(auto["selected_id"])
+        self.assertEqual(report["evidence"]["quality"], "none")
+        self.assertTrue(any("未检索到可用于分析" in warning for warning in report["warnings"]))
+
+    def test_windows_application_crash_event_is_auto_classified_without_inventing_mod(self):
+        provider = lambda: [{"time": "2026-12-27T23:01:02", "id": 1000, "provider": "Application Error",
+                             "message": "Faulting application name: left4dead2.exe\\nFaulting module name: client.dll\\nException code: 0xc0000005"}]
+        diag = CrashDiagnostics(self.game, self.root / "manager", self.root / "manager" / "catalog.json",
+                                self.root / "manager" / "cache.json", event_provider=provider)
+        report = diag.diagnose(make_state(), "")
+        auto = report["auto_scan"]
+        self.assertTrue(auto["used"])
+        self.assertEqual(auto["items"][0]["kind"], "windows_crash")
+        self.assertEqual(report["evidence"]["category"], "access_violation")
+        self.assertEqual(report["evidence"]["suspects"], [])
+        self.assertEqual(report["text_source"], "auto")
+
+    def test_event_provider_failure_is_reported_and_other_logs_still_work(self):
+        def broken():
+            raise OSError("事件日志服务暂不可用")
+        (self.game / "left4dead2" / "error.log").write_text("SCRIPT ERROR: bad script", encoding="utf-8")
+        diag = CrashDiagnostics(self.game, self.root / "manager", self.root / "manager" / "catalog.json",
+                                self.root / "manager" / "cache.json", event_provider=broken)
+        report = diag.diagnose(make_state(), "")
+        self.assertIn("事件日志服务暂不可用", report["auto_scan"]["windows_error"])
+        self.assertTrue(report["auto_scan"]["used"])
+        self.assertEqual(report["evidence"]["category"], "script_error")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
