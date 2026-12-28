@@ -221,8 +221,10 @@
   }
 
   function openRebindDialog() {
-    if (!currentState || rebindDialog.open) return;
-    $("rebindCurrentPath").textContent = currentState.game_root || "（未记录）";
+    if (rebindDialog.open) return;
+    $("rebindCurrentPath").textContent = currentState && currentState.game_root
+      ? currentState.game_root
+      : "（当前绑定目录无法读取，请直接填写新的游戏根目录）";
     $("rebindPathInput").value = "";
     $("rebindError").hidden = true;
     $("rebindError").textContent = "";

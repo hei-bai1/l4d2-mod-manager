@@ -26,7 +26,7 @@ from local_mods import LocalModFinder, StorageError, StorageSettings
 from mod_delete import ModDeleter
 from mod_details import ModInspector
 from first_run import SetupError, create_initial_catalog, detect_l4d2, rebind_catalog
-from manager_core import ManagerError, ModManagerCore
+from manager_core import ManagerError, ModManagerCore, default_game_running
 from mod_control import ModControl
 from workshop import WorkshopClient, WorkshopError
 
@@ -297,16 +297,28 @@ class Handler(BaseHTTPRequestHandler):
                 raw_game_root = body.get("game_root")
                 if not isinstance(raw_game_root, str) or not raw_game_root.strip():
                     raise SetupError("请填写新的 L4D2 游戏根目录。", "BAD_PATH")
-                before = CORE.scan()
-                if before["game_running"]:
-                    raise SetupError("检测到《求生之路2》正在运行，请先完全退出游戏再更改游戏目录。", "GAME_RUNNING")
-                if before["blocking"]:
-                    raise SetupError(CORE._blocking_message(before) + " 请先处理这些异常文件，再更改游戏目录。", "BLOCKED_STATE")
+                # The old binding can point at a directory that no longer exists
+                # (game moved/uninstalled). In that case scan() fails, so fall
+                # back to the process check and let rebind create a fresh
+                # library/inbox at the new game root.
+                before = None
+                try:
+                    before = CORE.scan()
+                except ManagerError:
+                    before = None
+                if before is None:
+                    if default_game_running():
+                        raise SetupError("检测到《求生之路2》正在运行，请先完全退出游戏再更改游戏目录。", "GAME_RUNNING")
+                else:
+                    if before["game_running"]:
+                        raise SetupError("检测到《求生之路2》正在运行，请先完全退出游戏再更改游戏目录。", "GAME_RUNNING")
+                    if before["blocking"]:
+                        raise SetupError(CORE._blocking_message(before) + " 请先处理这些异常文件，再更改游戏目录。", "BLOCKED_STATE")
                 if any(job.get("status") in {"probing", "queued", "downloading", "cancelling"}
                        for job in DOWNLOADER.jobs.values()):
                     raise SetupError("有下载任务正在进行，请等待完成或取消后再更改游戏目录。", "DOWNLOAD_ACTIVE")
                 disabled_message = ""
-                if before["active_file_count"] > 0:
+                if before is not None and before["active_file_count"] > 0:
                     disabled_message = CORE.disable_all().get("message", "")
                 old_catalog = json.loads(CATALOG_PATH.read_text(encoding="utf-8"))
                 result = rebind_catalog(CATALOG_PATH, raw_game_root)

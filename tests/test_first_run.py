@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import sys
 import tempfile
 import unittest
@@ -245,6 +246,23 @@ class RebindTests(unittest.TestCase):
         self.assertEqual(self.catalog.read_bytes(), catalog_before)
         self.assertTrue((self.old_game / "L4D2模组方案库" / "通用模组" / "sample.vpk").is_file())
         self.assertTrue((self.old_game / "L4D2新模组待导入" / "pending.vpk").is_file())
+
+    def test_rebind_recovers_when_old_game_directory_is_gone(self):
+        shutil.rmtree(self.old_game)
+        new_game = _make_game(self.root / "NewLibrary" / "steamapps" / "common" / "Left 4 Dead 2")
+        result = rebind_catalog(self.catalog, str(new_game))
+        catalog = json.loads(self.catalog.read_text(encoding="utf-8"))
+        self.assertEqual(catalog["game_root"], str(new_game.resolve()))
+        self.assertEqual(catalog["library_root"], str((new_game / "L4D2模组方案库").resolve()))
+        self.assertEqual(catalog["inbox_path"], str((new_game / "L4D2新模组待导入").resolve()))
+        self.assertTrue((new_game / "L4D2模组方案库" / "通用模组").is_dir())
+        self.assertTrue((new_game / "L4D2新模组待导入").is_dir())
+        self.assertEqual(result["moved"], [])
+        state = ModManagerCore(catalog, history_path=self.manager / "history.jsonl", game_running_fn=lambda: False).scan()
+        self.assertEqual(state["active_vpk_count"], 0)
+        self.assertEqual(state["total_mod_count"], 0)
+        self.assertFalse(state["blocking"])
+        self.assertTrue(state["game_root_valid"])
 
 
 if __name__ == "__main__":

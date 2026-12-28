@@ -443,8 +443,6 @@ def rebind_catalog(catalog_path: Path | str, game_root: str, game_running: bool 
     new_root = _resolve_game_root(game_root, "新的 L4D2 游戏根目录")
     if _norm(new_root) == _norm(old_root):
         raise SetupError("新目录与当前绑定的游戏目录相同，无需更改。", "SAME_GAME_ROOT")
-    if not old_library.is_dir():
-        raise SetupError(f"找不到当前的方案库目录：{old_library}。未做任何更改。", "LIBRARY_MISSING")
     new_addons = new_root / "left4dead2" / "addons"
     try:
         new_addons.mkdir(exist_ok=True)
@@ -459,9 +457,14 @@ def rebind_catalog(catalog_path: Path | str, game_root: str, game_running: bool 
 
     if _norm(old_library) == _norm(old_root / LIBRARY_FOLDER):
         new_library = new_root / LIBRARY_FOLDER
-        if _norm(new_library) != _norm(old_library):
+        # If the old default library is already gone (game folder moved or
+        # deleted), rebinding still works and recreates an empty library at the
+        # new game root instead of leaving the user stuck with a dead binding.
+        if old_library.is_dir() and _norm(new_library) != _norm(old_library):
             moves.append((old_library, new_library, "方案库"))
     else:
+        if not old_library.is_dir():
+            raise SetupError(f"找不到当前的方案库目录：{old_library}。未做任何更改。", "LIBRARY_MISSING")
         kept.append("方案库（自定义位置，未移动）")
 
     if old_inbox is not None:
@@ -495,6 +498,10 @@ def rebind_catalog(catalog_path: Path | str, game_root: str, game_running: bool 
         if new_inbox is not None and not new_inbox.exists():
             new_inbox.mkdir(parents=True, exist_ok=True)
             created_dirs.append(new_inbox)
+        if not new_library.exists():
+            new_library.mkdir(parents=True, exist_ok=True)
+            created_dirs.append(new_library)
+        (new_library / "通用模组").mkdir(exist_ok=True)
         if not new_addons.exists():
             new_addons.mkdir(parents=True, exist_ok=True)
             created_dirs.append(new_addons)
