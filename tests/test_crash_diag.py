@@ -201,6 +201,44 @@ class CrashDiagnosticsTests(unittest.TestCase):
         self.assertTrue(report["auto_scan"]["used"])
         self.assertEqual(report["evidence"]["category"], "script_error")
 
+    def test_diagnostics_history_is_isolated_per_bound_game_root(self):
+        self.diag.observe(make_state())
+        self.assertEqual(len(self.diag.data["configs"]), 1)
+        other_game = self.root / "other_game"
+        (other_game / "left4dead2").mkdir(parents=True)
+        (other_game / "left4dead2" / "addonlist.txt").write_text(
+            '"AddonList"\n{\n\t"other.vpk"\t\t"1"\n}\n', encoding="utf-8")
+        manager = self.root / "manager"
+        other = CrashDiagnostics(other_game, manager, manager / "catalog.json", manager / "cache.json",
+                                 event_provider=lambda: [])
+        self.assertEqual(other.data["game_root"], str(other_game))
+        self.assertEqual(other.data["configs"], [])
+        self.assertEqual(other.data["dumps"], {})
+        report = other.diagnose(make_state(), "")
+        self.assertEqual(report["game_root"], str(other_game))
+        # addonlist is read from the newly bound game directory, not the old one.
+        self.assertEqual(report["addonlist"]["disabled_count"], 0)
+        self.assertEqual(report["addonlist"]["present"], True)
+        stored = json.loads((manager / "diagnostics_state.json").read_text(encoding="utf-8"))
+        self.assertEqual(stored["game_root"], str(other_game))
+        self.assertEqual(len(stored["configs"]), 1)
+        # Switching back also starts from a clean baseline instead of reviving old records.
+        back = CrashDiagnostics(self.game, manager, manager / "catalog.json", manager / "cache.json",
+                                event_provider=lambda: [])
+        self.assertEqual(back.data["configs"], [])
+        self.assertEqual(back.data["game_root"], str(self.game))
+
+    def test_legacy_diagnostics_state_without_game_root_is_reset(self):
+        manager = self.root / "manager"
+        (manager / "diagnostics_state.json").write_text(json.dumps({
+            "schema": 1, "configs": [{"signature": "old"}], "dumps": {"k": {"note": "old"}},
+        }), encoding="utf-8")
+        diag = CrashDiagnostics(self.game, manager, manager / "catalog.json", manager / "cache.json",
+                                event_provider=lambda: [])
+        self.assertEqual(diag.data["game_root"], str(self.game))
+        self.assertEqual(diag.data["configs"], [])
+        self.assertEqual(diag.data["dumps"], {})
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

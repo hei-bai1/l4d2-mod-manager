@@ -197,7 +197,21 @@ class CrashDiagnostics:
         stored = _read_json(self.state_path, {})
         if not isinstance(stored, dict) or stored.get("schema") != 1:
             stored = {}
-        self.data = {"schema": 1, "configs": stored.get("configs", []), "dumps": stored.get("dumps", {})}
+        # Config baselines and dump caches belong to one bound game directory.
+        # When the binding changes (for example after "更改游戏目录"), old
+        # baselines must not be mixed with the new installation's crash dumps.
+        # Legacy state without game_root is discarded conservatively as well.
+        root_key = os.path.normcase(os.path.normpath(str(self.game_root)))
+        stored_root = str(stored.get("game_root") or "").strip()
+        same_root = bool(stored_root) and os.path.normcase(os.path.normpath(stored_root)) == root_key
+        configs = stored.get("configs", []) if same_root else []
+        dumps = stored.get("dumps", {}) if same_root else {}
+        self.data = {
+            "schema": 1,
+            "game_root": str(self.game_root),
+            "configs": configs if isinstance(configs, list) else [],
+            "dumps": dumps if isinstance(dumps, dict) else {},
+        }
 
     # ---------------------------------------------------------- config timeline
     def addonlist(self) -> dict[str, str]:
@@ -673,7 +687,8 @@ class CrashDiagnostics:
                   "active_vpk_count": len(active_mods), "effective_vpk_count": len(loaded_mods), "game_running": bool(state.get("game_running")),
                   "blocking": bool(state.get("blocking")), "recorded_at": (current_rec or {}).get("recorded_at"),
                   "baseline_count": len(configs)}
-        return {"generated_at": _now(), "config": config, "addonlist": addon_info, "auto_scan": auto_scan,
+        return {"generated_at": _now(), "game_root": str(self.game_root),
+                "config": config, "addonlist": addon_info, "auto_scan": auto_scan,
                 "text_source": "manual" if manual_text else ("auto" if auto_used else "none"),
                 "dumps": {"count": len(items), "failed_count": failed, "latest": dump_info,
                           "available": [{k: d[k] for k in ("name", "kind", "time", "size")} for d in items[:8]]},

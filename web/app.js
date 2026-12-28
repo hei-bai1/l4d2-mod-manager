@@ -1046,7 +1046,7 @@
     return { cls: "none", tag: "无有效报错", sub: "不猜模组" };
   }
 
-  function renderCrashAutoScan(auto) {
+  function renderCrashAutoScan(auto, gameRoot = "") {
     const box = $("crashAutoScan");
     if (!box) return;
     if (!auto) { box.innerHTML = ""; return; }
@@ -1070,7 +1070,7 @@
         <button type="button" class="btn btn-ghost btn-small" data-crash-log-action="rescan">重新扫描本机</button>
       </div>
       ${rows || `<div class="crash-auto-empty">未检索到可读取的 L4D2 文本错误日志或崩溃事件。仍可粘贴报错、导入文本日志；已有的 .mdmp 转储在下方单独显示。</div>`}
-      <div class="crash-auto-foot">只读扫描本机最近30天的 Windows Application 事件与游戏目录日志，不上传。低价值的资源泄漏监控会列出但不会自动当作崩溃原因；手动粘贴/导入的日志优先于自动结果。</div>`;
+      <div class="crash-auto-foot">只读扫描本机最近30天的 Windows Application 事件与游戏目录日志，不上传。当前读取的游戏目录：<code>${esc(gameRoot || "未知")}</code>。低价值的资源泄漏监控会列出但不会自动当作崩溃原因；手动粘贴/导入的日志优先于自动结果。</div>`;
   }
 
   function renderCrashReport(report) {
@@ -1113,7 +1113,7 @@
 
     const ev = report.evidence;
     const grade = crashGrade(report);
-    renderCrashAutoScan(report.auto_scan || null);
+    renderCrashAutoScan(report.auto_scan || null, report.game_root || "");
     let suspectsHtml = "";
     if (ev.suspects.length) {
       suspectsHtml = `<div class="crash-suspect-list">${ev.suspects.map((s) => {

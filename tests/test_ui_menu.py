@@ -103,7 +103,7 @@ class UIMenuTests(unittest.TestCase):
         self.assertIn('id="crashAutoScan"', self.html)
         self.assertIn('id="crashFile"', self.html)
         self.assertIn('id="crashText"', self.html)
-        for needle in ["function renderCrashAutoScan(auto)", "data-crash-log-action", "force: Boolean(force)", "report.auto_scan", 'api("/api/diagnostics/analyze", "POST", { text: $("crashText").value, force: Boolean(force) })']:
+        for needle in ['function renderCrashAutoScan(auto, gameRoot = "")', "data-crash-log-action", "force: Boolean(force)", "report.auto_scan", "report.game_root", 'api("/api/diagnostics/analyze", "POST", { text: $("crashText").value, force: Boolean(force) })']:
             self.assertIn(needle, self.js)
         for needle in [".crash-auto-scan", ".crash-auto-item.is-used", ".crash-auto-use", ".crash-auto-foot", ".crash-evidence-source"]:
             self.assertIn(needle, self.css)

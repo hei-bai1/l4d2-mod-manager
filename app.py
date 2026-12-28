@@ -80,7 +80,7 @@ def load_or_create_token() -> str:
 
 TOKEN = load_or_create_token()
 SERVER: ThreadingHTTPServer | None = None
-APP_VERSION = "2.12.0"
+APP_VERSION = "2.12.1"
 RUNTIME_READY = load_runtime()
 
 
