@@ -2,14 +2,20 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import re
 import threading
 import time
 from pathlib import Path
 
+from image_sources import fetch_image, image_suffix, trusted_preview_url
 from manager_core import ManagerError
-from vpk_reader import VpkReadError, addon_title, read_vpk
+from vpk_reader import VpkReadError, addon_title, read_vpk, read_vpk_entry
+
+
+PREVIEW_FAILURE_SECONDS = 300
 
 
 RESOURCE_LABELS = {
@@ -70,6 +76,11 @@ class ModInspector:
         self.workshop_cache_path = Path(workshop_cache_path) if workshop_cache_path else None
         self.lock = threading.RLock()
         self.memory: dict[str, tuple[float, dict]] = {}
+        self.thumbnail_cache_dir = self.catalog_path.parent / "thumbnail_cache"
+        self._preview_items: list[dict] = []
+        self._preview_cache_key: tuple[int, int] | None = None
+        self._preview_failures: dict[str, float] = {}
+        self._preview_inflight: set[str] = set()
 
     @staticmethod
     def _find(core, ident: str, with_state: bool = True) -> tuple[dict, dict, dict]:
@@ -84,7 +95,7 @@ class ModInspector:
                     return scheme, mod, row
         raise ManagerError(f"未知模组：{ident}", "UNKNOWN_MOD")
 
-    def thumbnail(self, core, ident: str) -> Path | None:
+    def thumbnail(self, core, ident: str, *, fetch_remote: bool = True) -> Path | None:
         scheme, mod, _row = self._find(core, ident, with_state=False)
         library = Path(core.catalog["library_root"])
         candidates = []
@@ -97,7 +108,199 @@ class ModInspector:
             for path in (core.addons / name, library / scheme["folder"] / name):
                 if path.is_file():
                     return path
+        embedded = self._embedded_thumbnail(core, scheme, mod)
+        if embedded:
+            return embedded
+        url = self._preview_url_for(mod)
+        if not url:
+            return None
+        cached = self._find_cached_image(self._cache_stem("workshop|" + url))
+        if cached or not fetch_remote:
+            return cached
+        return self._workshop_thumbnail(mod)
+
+    def _cache_stem(self, identity: str) -> str:
+        return hashlib.sha256(identity.encode("utf-8")).hexdigest()[:32]
+
+    def _find_cached_image(self, stem: str) -> Path | None:
+        for ext in (".jpg", ".png", ".gif", ".webp"):
+            path = self.thumbnail_cache_dir / (stem + ext)
+            try:
+                with path.open("rb") as handle:
+                    head = handle.read(12)
+            except OSError:
+                continue
+            if image_suffix(head) == ext:
+                return path
         return None
+
+    def _write_cached_image(self, stem: str, data: bytes) -> Path | None:
+        ext = image_suffix(data)
+        if not ext:
+            return None
+        cache_path = self.thumbnail_cache_dir / (stem + ext)
+        temp = None
+        try:
+            self.thumbnail_cache_dir.mkdir(parents=True, exist_ok=True)
+            temp = cache_path.with_name(f"{cache_path.name}.{threading.get_ident()}.tmp")
+            temp.write_bytes(data)
+            os.replace(temp, cache_path)
+        except OSError:
+            if temp is not None:
+                try:
+                    temp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            return None
+        return cache_path
+
+    def _embedded_thumbnail(self, core, scheme, mod) -> Path | None:
+        """Extract addonimage.jpg from the VPK when no separate jpg exists."""
+        vpk_name = mod.get("vpk_filename")
+        if not vpk_name:
+            return None
+        library = Path(core.catalog["library_root"])
+        vpk_path = next((path for path in (core.addons / vpk_name, library / scheme["folder"] / vpk_name)
+                         if path.is_file()), None)
+        if vpk_path is None:
+            return None
+        vpk_meta = next((entry for entry in mod.get("files", []) if entry.get("kind") == "vpk"), {})
+        identity = f"{mod.get('id', '')}|{vpk_meta.get('sha256', '')}|{vpk_name}"
+        stem = self._cache_stem(identity)
+        cached = self._find_cached_image(stem)
+        if cached:
+            return cached
+        try:
+            data = read_vpk_entry(vpk_path, "addonimage.jpg")
+        except (VpkReadError, OSError):
+            return None
+        if not data or data[:3] != b"\xff\xd8\xff":
+            return None
+        return self._write_cached_image(stem, data)
+
+    def _workshop_preview_items(self) -> list[dict]:
+        """Read trusted preview URLs from the cached public Workshop metadata."""
+        if not self.workshop_cache_path:
+            return []
+        try:
+            stat = self.workshop_cache_path.stat()
+        except OSError:
+            return []
+        key = (stat.st_mtime_ns, stat.st_size)
+        with self.lock:
+            if key == self._preview_cache_key:
+                return self._preview_items
+        items: list[dict] = []
+        try:
+            raw = json.loads(self.workshop_cache_path.read_text(encoding="utf-8"))
+            table = raw.get("items", {}) if isinstance(raw, dict) else {}
+            if isinstance(table, dict):
+                for ident, entry in table.items():
+                    if not isinstance(entry, dict):
+                        continue
+                    preview = str(entry.get("preview_url") or "").strip()
+                    if not trusted_preview_url(preview):
+                        continue
+                    try:
+                        file_size = int(entry.get("file_size") or 0)
+                    except (TypeError, ValueError):
+                        file_size = 0
+                    items.append({
+                        "id": str(ident or entry.get("id") or ""),
+                        "filename": str(entry.get("filename") or "").lower(),
+                        "file_size": file_size,
+                        "preview_url": preview,
+                    })
+        except (OSError, ValueError):
+            items = []
+        with self.lock:
+            self._preview_items = items
+            self._preview_cache_key = key
+        return items
+
+    def _preview_url_for(self, mod: dict) -> str:
+        ident = str(mod.get("id") or "")
+        filename = str(mod.get("vpk_filename") or "").lower()
+        vpk_meta = next((entry for entry in mod.get("files", []) if entry.get("kind") == "vpk"), {})
+        try:
+            size = int(vpk_meta.get("size") or 0)
+        except (TypeError, ValueError):
+            size = 0
+        items = self._workshop_preview_items()
+        if ident:
+            for item in items:
+                if item["id"] == ident:
+                    return item["preview_url"]
+        if filename:
+            matches = [item for item in items if item["filename"] == filename]
+            if size:
+                exact = [item for item in matches if item["file_size"] == size]
+                if exact:
+                    return exact[0]["preview_url"]
+            if len(matches) == 1:
+                return matches[0]["preview_url"]
+        return ""
+
+    def _workshop_thumbnail(self, mod: dict, *, timeout: float = 6.0) -> Path | None:
+        """Fetch and cache the public Workshop preview when no jpg is present."""
+        url = self._preview_url_for(mod)
+        if not url:
+            return None
+        stem = self._cache_stem("workshop|" + url)
+        cached = self._find_cached_image(stem)
+        if cached:
+            return cached
+        now = time.time()
+        with self.lock:
+            failed_at = self._preview_failures.get(url)
+            if failed_at and now - failed_at < PREVIEW_FAILURE_SECONDS:
+                return None
+        fetched = fetch_image(url, timeout=timeout)
+        if fetched is None:
+            with self.lock:
+                self._preview_failures[url] = now
+            return None
+        data, _source = fetched
+        thumbnail = self._write_cached_image(stem, data)
+        if thumbnail is None:
+            with self.lock:
+                self._preview_failures[url] = now
+            return None
+        with self.lock:
+            self._preview_failures.pop(url, None)
+        return thumbnail
+
+    def preview_url(self, core, ident: str) -> str:
+        """Return the trusted cached Workshop preview URL for a mod, if known."""
+        _scheme, mod, _row = self._find(core, ident, with_state=False)
+        return self._preview_url_for(mod)
+
+    def warm_thumbnail(self, core, ident: str) -> bool:
+        """Start one background cache fill for a remote preview; never block."""
+        _scheme, mod, _row = self._find(core, ident, with_state=False)
+        url = self._preview_url_for(mod)
+        if not url:
+            return False
+        if self._find_cached_image(self._cache_stem("workshop|" + url)):
+            return True
+        now = time.time()
+        with self.lock:
+            failed_at = self._preview_failures.get(url)
+            if failed_at and now - failed_at < PREVIEW_FAILURE_SECONDS:
+                return False
+            if url in self._preview_inflight:
+                return True
+            self._preview_inflight.add(url)
+
+        def worker() -> None:
+            try:
+                self._workshop_thumbnail(mod, timeout=15)
+            finally:
+                with self.lock:
+                    self._preview_inflight.discard(url)
+
+        threading.Thread(target=worker, name=f"thumbnail-{ident}"[:40], daemon=True).start()
+        return True
 
     def _inspect_vpk(self, path: Path, title: str) -> dict:
         stat = path.stat()
@@ -150,7 +353,8 @@ class ModInspector:
                 info = {"inspection_error": str(exc), "addoninfo": {"found": False, "title": mod.get("title"), "author": "", "version": "", "tagline": "", "description": ""}, "resources": [], "entry_count": 0}
         else:
             info = {"inspection_error": "找不到 VPK 文件，无法读取 addoninfo。", "addoninfo": {"found": False, "title": mod.get("title"), "author": "", "version": "", "tagline": "", "description": ""}, "resources": [], "entry_count": 0}
-        thumb = self.thumbnail(core, ident)
+        thumb = self.thumbnail(core, ident, fetch_remote=False)
+        remote_preview = "" if thumb else self._preview_url_for(mod)
         workshop = None
         if self.workshop_cache_path and str(mod.get("id", "")).isdigit():
             try:
@@ -164,5 +368,5 @@ class ModInspector:
                 "scheme": scheme["key"], "folder": scheme["folder"], "active": bool(row.get("active")),
                 "game_enabled": bool(row.get("game_enabled")), "game_flag": row.get("game_flag"),
                 "vpk_filename": mod.get("vpk_filename"), "files": actual,
-                "thumbnail_available": bool(thumb), "slots": [{"raw": s, "label": slot_label(s)} for s in mod.get("slots", [])],
+                "thumbnail_available": bool(thumb or remote_preview), "slots": [{"raw": s, "label": slot_label(s)} for s in mod.get("slots", [])],
                 "workshop": workshop, **info}

@@ -2,9 +2,12 @@
   "use strict";
   const $ = (id) => document.getElementById(id);
   const token = document.querySelector('meta[name="manager-token"]').content;
+  const pathUI = window.L4D2PathUI;
   let detected = null;
   let autoLibrary = "";
   let autoInbox = "";
+  let checkSeq = 0;
+  let checkTimer = null;
   function renderCandidates(list) {
     const select = $("setupCandidateList");
     select.innerHTML = "";
@@ -22,13 +25,56 @@
     const base = String(root || "").trim().replace(/[\\/]+$/, "");
     return { library: base ? `${base}\\L4D2模组方案库` : "", inbox: base ? `${base}\\L4D2新模组待导入` : "" };
   }
-  function updateDerived(force = false) {
-    const next = derive($("setupGameRoot").value);
+  function updateDerived(force = false, root = null) {
+    const next = derive(root === null ? $("setupGameRoot").value : root);
     if (force || !$("setupLibraryRoot").value.trim() || $("setupLibraryRoot").value === autoLibrary) $("setupLibraryRoot").value = next.library;
     if (force || !$("setupInboxPath").value.trim() || $("setupInboxPath").value === autoInbox) $("setupInboxPath").value = next.inbox;
     autoLibrary = next.library; autoInbox = next.inbox;
   }
   function error(message) { $("setupError").textContent = message || ""; $("setupError").hidden = !message; }
+  function showPathCheck(html, valid = null) {
+    const box = $("setupPathCheck");
+    if (!html) {
+      box.hidden = true;
+      box.innerHTML = "";
+      box.dataset.valid = "";
+      return;
+    }
+    box.innerHTML = html;
+    box.hidden = false;
+    box.dataset.valid = valid === null ? "" : (valid ? "1" : "0");
+  }
+  function renderDiagnostics(value) {
+    const wrap = $("setupDiagnostics");
+    const html = pathUI ? pathUI.renderDiagnostics(value) : "";
+    $("setupDiagnosticsBody").innerHTML = html;
+    wrap.hidden = !html;
+  }
+  async function validatePath() {
+    const raw = $("setupGameRoot").value;
+    const seq = ++checkSeq;
+    if (!raw.trim()) { showPathCheck(""); return; }
+    try {
+      const response = await fetch("/api/game/validate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Manager-Token": token },
+        body: JSON.stringify({ game_root: raw }),
+      });
+      const data = await response.json();
+      if (seq !== checkSeq) return;
+      if (!response.ok || !data.ok) throw new Error(data.error || `HTTP ${response.status}`);
+      showPathCheck(pathUI.renderCheck(data.check), data.check.valid);
+      if (data.check.valid) updateDerived(false, data.check.root);
+    } catch (err) {
+      if (seq !== checkSeq) return;
+      const message = pathUI ? pathUI.escapeHtml(err.message || String(err)) : "";
+      showPathCheck(`<div class="game-check is-invalid"><div class="game-check-head is-bad"><span class="game-check-badge">!</span><strong>无法校验这个路径</strong></div><p class="game-check-hint">${message}</p></div>`, false);
+    }
+  }
+  function schedulePathCheck(delay = 220) {
+    window.clearTimeout(checkTimer);
+    checkTimer = window.setTimeout(validatePath, delay);
+  }
   async function loadStatus(manual = false) {
     try {
       const response = await fetch("/api/setup/status", { cache: "no-store" });
@@ -48,6 +94,8 @@
         $("setupDetectedNote").textContent = manual ? "没有自动找到，请手动粘贴游戏根目录。" : "没有自动找到，请手动填写。";
       }
       renderCandidates(candidates);
+      renderDiagnostics(detected);
+      schedulePathCheck(0);
       error("");
     } catch (err) {
       $("setupDetectedNote").textContent = "";
@@ -58,10 +106,14 @@
     $("setupDetectedNote").textContent = "正在自动检测…";
     await loadStatus(true);
   });
-  $("setupGameRoot").addEventListener("input", () => updateDerived(false));
+  $("setupGameRoot").addEventListener("input", () => {
+    updateDerived(false);
+    schedulePathCheck();
+  });
   $("setupCandidateList").addEventListener("change", () => {
     $("setupGameRoot").value = $("setupCandidateList").value;
     updateDerived(false);
+    schedulePathCheck(0);
   });
   $("setupInitBtn").addEventListener("click", async () => {
     error("");

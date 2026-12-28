@@ -18,6 +18,8 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+from game_paths import inspect_game_root
+
 
 class ManagerError(Exception):
     def __init__(self, message: str, code: str = "MANAGER_ERROR", details=None):
@@ -67,6 +69,8 @@ class ModManagerCore:
         self.game_running_fn = game_running_fn
         self.lock = threading.RLock()
         self.history_path = history_path or (Path(__file__).resolve().parent / "history.jsonl")
+        self._download_index: dict[str, str] = {}
+        self._download_index_key: tuple[int, int] | None = None
         self.schemes = catalog["schemes"]
         self.by_key = {s["key"]: s for s in self.schemes}
         self.by_folder = {s["folder"]: s for s in self.schemes}
@@ -94,6 +98,45 @@ class ModManagerCore:
                     self.files[f["filename"]] = meta
                     if f["kind"] == "vpk":
                         self.vpk_names.add(f["filename"])
+
+    def _download_index_by_filename(self) -> dict[str, str]:
+        """Map downloaded VPK basenames to their latest download time.
+
+        The history is append-only and may also contain activate/organize rows.
+        Reading it lets the read-only mod list mark files that came through this
+        manager's downloader without writing any extra state into the catalog.
+        """
+        try:
+            stat = self.history_path.stat()
+        except OSError:
+            self._download_index = {}
+            self._download_index_key = None
+            return {}
+        key = (stat.st_mtime_ns, stat.st_size)
+        if key == self._download_index_key:
+            return self._download_index
+        found: dict[str, str] = {}
+        try:
+            with self.history_path.open("r", encoding="utf-8") as handle:
+                for line in handle:
+                    try:
+                        row = json.loads(line)
+                    except ValueError:
+                        continue
+                    if not isinstance(row, dict) or row.get("action") != "download":
+                        continue
+                    raw_path = row.get("path")
+                    if not isinstance(raw_path, str) or not raw_path.strip():
+                        continue
+                    name = Path(raw_path).name.lower()
+                    stamp = str(row.get("time") or "")
+                    if name and (name not in found or stamp > found[name]):
+                        found[name] = stamp
+        except OSError:
+            found = {}
+        self._download_index = found
+        self._download_index_key = key
+        return found
 
     # ------------------------------------------------------------------ scan
     def scan(self) -> dict:
@@ -166,6 +209,7 @@ class ModManagerCore:
 
             scheme_states = []
             effective_vpk_count = 0
+            downloads = self._download_index_by_filename()
             for s in self.schemes:
                 want_vpk = {m["vpk_filename"] for m in s["mods"]}
                 want_all = {f["filename"] for m in s["mods"] for f in m["files"]}
@@ -185,6 +229,7 @@ class ModManagerCore:
                     game_enabled = bool(is_active and flag != "0")
                     if game_enabled:
                         effective_vpk_count += 1
+                    downloaded_at = downloads.get(m["vpk_filename"].lower(), "")
                     mod_rows.append({
                         "id": m["id"],
                         "title": m["title"],
@@ -193,6 +238,8 @@ class ModManagerCore:
                         "active": is_active,
                         "game_enabled": game_enabled,
                         "game_flag": flag,
+                        "downloaded": bool(downloaded_at),
+                        "downloaded_at": downloaded_at,
                     })
                 scheme_states.append({
                     "key": s["key"],
@@ -209,11 +256,14 @@ class ModManagerCore:
             running = bool(self.game_running_fn())
             blocking = bool(foreign_vpks or modified or duplicates or missing)
             game_root = self.addons.parent.parent
+            game_inspection = inspect_game_root(game_root, normalize=False)
             return {
                 "app_id": "l4d2-mod-manager",
                 "generated_at": self.catalog.get("generated_at"),
                 "game_root": str(game_root),
-                "game_root_valid": (self.addons.parent / "left4dead2.exe").is_file(),
+                "game_root_valid": game_inspection.valid,
+                "game_root_issues": [issue.as_dict() for issue in game_inspection.issues],
+                "game_root_warnings": [warning.as_dict() for warning in game_inspection.warnings],
                 "addons_root": str(self.addons),
                 "library_root": str(self.library),
                 "inbox_path": str(self.inbox),

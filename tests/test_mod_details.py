@@ -9,12 +9,15 @@ import tempfile
 import unittest
 import zlib
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from manager_core import ModManagerCore  # noqa: E402
 from mod_details import ModInspector, parse_addoninfo, slot_label  # noqa: E402
+from image_sources import image_suffix  # noqa: E402
+from vpk_reader import VpkReadError, read_vpk_entry  # noqa: E402
 
 
 def build_vpk(path: Path, files: dict[str, bytes]) -> None:
@@ -121,6 +124,118 @@ class ModDetailsTests(unittest.TestCase):
         self.assertEqual(plain["addoninfo"]["description"], "")
         self.assertEqual([(r["key"], r["count"]) for r in plain["resources"]], [("sound", 1)])
         self.assertEqual(plain["slots"], [])
+
+    def test_embedded_addonimage_is_extracted_when_no_separate_jpg_exists(self):
+        image = b"\xff\xd8\xff\xe0embedded-preview"
+        build_vpk(self.vpk_path, {"addoninfo.txt": self.info, "addonimage.jpg": image, "models/a.mdl": b"model"})
+        self.jpg_path.unlink()
+        vdata = self.vpk_path.read_bytes()
+        cat = json.loads(self.catalog_path.read_text(encoding="utf-8"))
+        mod = cat["schemes"][0]["mods"][0]
+        mod["jpg_filename"] = None
+        mod["files"] = [{"filename": self.vpk_path.name, "kind": "vpk", "size": len(vdata), "sha256": sha(vdata)}]
+        cat["schemes"][0]["vpk_bytes"] = len(vdata)
+        self.catalog_path.write_text(json.dumps(cat, ensure_ascii=False), encoding="utf-8")
+        core = ModManagerCore(cat, history_path=self.root / "history.jsonl", game_running_fn=lambda: False)
+        inspector = ModInspector(self.catalog_path)
+        thumb = inspector.thumbnail(core, "3000000001")
+        self.assertIsNotNone(thumb)
+        self.assertEqual(thumb.parent, self.root / "thumbnail_cache")
+        self.assertEqual(thumb.read_bytes(), image)
+        self.assertEqual(inspector.thumbnail(core, "3000000001"), thumb)
+        self.assertTrue(inspector.details(core, "3000000001")["thumbnail_available"])
+        # A non-JPEG payload inside the VPK must never be served as a thumbnail.
+        build_vpk(self.vpk_path, {"addonimage.jpg": b"not-a-jpeg"})
+        vdata = self.vpk_path.read_bytes()
+        mod["files"][0].update({"size": len(vdata), "sha256": sha(vdata)})
+        cat["schemes"][0]["vpk_bytes"] = len(vdata)
+        self.catalog_path.write_text(json.dumps(cat, ensure_ascii=False), encoding="utf-8")
+        core = ModManagerCore(cat, history_path=self.root / "history.jsonl", game_running_fn=lambda: False)
+        self.assertIsNone(inspector.thumbnail(core, "3000000001"))
+
+    def test_vpk_entry_reader_returns_only_requested_entry_and_enforces_size_limit(self):
+        self.assertEqual(read_vpk_entry(self.vpk_path, "addonimage.jpg"), b"embedded-preview")
+        self.assertEqual(read_vpk_entry(self.vpk_path, "ADDONIMAGE.JPG"), b"embedded-preview")
+        self.assertIsNone(read_vpk_entry(self.vpk_path, "missing.jpg"))
+        with self.assertRaises(VpkReadError):
+            read_vpk_entry(self.vpk_path, "addonimage.jpg", max_size=4)
+
+    def test_workshop_preview_fallback_fetches_trusted_cdn_and_caches(self):
+        vpk_file = self.folder / "minimalism.vpk"
+        build_vpk(vpk_file, {"addoninfo.txt": b'addontitle "Minimalism"', "materials/a.vmt": b"mat"})
+        self.vpk_path.unlink()
+        self.jpg_path.unlink()
+        vdata = vpk_file.read_bytes()
+        cat = json.loads(self.catalog_path.read_text(encoding="utf-8"))
+        mod = cat["schemes"][0]["mods"][0]
+        mod.update({
+            "id": "minimalism", "title": "Minimalism", "vpk_filename": vpk_file.name, "jpg_filename": None,
+            "files": [{"filename": vpk_file.name, "kind": "vpk", "size": len(vdata), "sha256": sha(vdata)}],
+            "slots": [],
+        })
+        cat["schemes"][0]["vpk_bytes"] = len(vdata)
+        self.catalog_path.write_text(json.dumps(cat, ensure_ascii=False), encoding="utf-8")
+        core = ModManagerCore(cat, history_path=self.root / "history.jsonl", game_running_fn=lambda: False)
+        workshop_cache = self.root / "workshop_cache.json"
+        cache_data = {"schema": 1, "items": {"3844292869": {
+            "filename": "minimalism.vpk", "file_size": len(vdata),
+            "preview_url": "https://images.steamusercontent.com/ugc/123/preview.gif",
+        }}}
+        workshop_cache.write_text(json.dumps(cache_data), encoding="utf-8")
+        inspector = ModInspector(self.catalog_path, workshop_cache)
+        image = b"GIF89a" + b"workshop-preview"
+        self.assertEqual(image_suffix(image), ".gif")
+        self.assertEqual(image_suffix(b"RIFF\x00\x00\x00\x00WEBP"), ".webp")
+        self.assertEqual(image_suffix(b"\xff\xd8\xff\xe0"), ".jpg")
+        self.assertEqual(image_suffix(b"\x89PNG\r\n\x1a\n"), ".png")
+
+        class FakeResponse:
+            def __init__(self, data):
+                self.data = data
+                self.pos = 0
+
+            def read(self, limit=-1):
+                if limit < 0:
+                    limit = len(self.data) - self.pos
+                chunk = self.data[self.pos:self.pos + limit]
+                self.pos += len(chunk)
+                return chunk
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        calls = []
+
+        def fake_urlopen(request, timeout=0):
+            calls.append((request.full_url, timeout))
+            return FakeResponse(image)
+
+        self.assertEqual(inspector.preview_url(core, "minimalism"),
+                         "https://images.steamusercontent.com/ugc/123/preview.gif")
+        with mock.patch("image_sources.urlopen") as forbidden:
+            self.assertIsNone(inspector.thumbnail(core, "minimalism", fetch_remote=False))
+            forbidden.assert_not_called()
+        with mock.patch("image_sources.urlopen", side_effect=fake_urlopen):
+            thumb = inspector.thumbnail(core, "minimalism")
+            self.assertEqual(inspector.thumbnail(core, "minimalism"), thumb)
+        self.assertIsNotNone(thumb)
+        self.assertEqual(thumb.parent, self.root / "thumbnail_cache")
+        self.assertEqual(thumb.suffix, ".gif")
+        self.assertEqual(thumb.read_bytes(), image)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][0], "https://cdn.steamusercontent.com/ugc/123/preview.gif")
+        self.assertEqual(calls[0][1], 6)
+        self.assertTrue(inspector.details(core, "minimalism")["thumbnail_available"])
+        # A preview URL outside the trusted Steam hosts must never be fetched.
+        cache_data["items"]["3844292869"]["preview_url"] = "http://evil.example/preview.jpg"
+        workshop_cache.write_text(json.dumps(cache_data), encoding="utf-8")
+        fresh = ModInspector(self.catalog_path, workshop_cache)
+        with mock.patch("image_sources.urlopen") as forbidden:
+            self.assertIsNone(fresh.thumbnail(core, "minimalism"))
+            forbidden.assert_not_called()
 
 
 if __name__ == "__main__":

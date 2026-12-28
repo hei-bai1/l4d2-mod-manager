@@ -25,7 +25,7 @@ def _make_game(root: Path, with_exe: bool = True) -> Path:
     left = root / "left4dead2"
     (left / "addons").mkdir(parents=True, exist_ok=True)
     if with_exe:
-        (left / "left4dead2.exe").write_bytes(b"MZ-test")
+        (root / "left4dead2.exe").write_bytes(b"MZ-test")
     return root
 
 
@@ -61,7 +61,7 @@ class FirstRunTests(unittest.TestCase):
         self.game = self.root / "SteamLibrary" / "steamapps" / "common" / "Left 4 Dead 2"
         self.left = self.game / "left4dead2"
         (self.left / "addons").mkdir(parents=True)
-        (self.left / "left4dead2.exe").write_bytes(b"MZ-test")
+        (self.game / "left4dead2.exe").write_bytes(b"MZ-test")
         self.manager = self.root / "manager"
         self.manager.mkdir()
         self.catalog = self.manager / "catalog.json"
@@ -112,6 +112,19 @@ class FirstRunTests(unittest.TestCase):
         with self.assertRaises(SetupError) as missing:
             create_initial_catalog(self.manager, self.manager / "other.json", str(self.root / "not-game"))
         self.assertEqual(missing.exception.code, "GAME_NOT_FOUND")
+
+    def test_root_executable_is_required_and_a_nested_copy_is_not_sufficient(self):
+        catalog = create_initial_catalog(self.manager, self.catalog, str(self.game))
+        state = ModManagerCore(catalog, history_path=self.manager / "history.jsonl", game_running_fn=lambda: False).scan()
+        self.assertTrue(state["game_root_valid"])
+        # Standard L4D2 puts the launcher next to left4dead2\; the v2.12.x check
+        # mistakenly looked inside left4dead2\ instead. Make sure that layout
+        # still reports the binding as invalid instead of silently regressing.
+        (self.left / "left4dead2.exe").write_bytes((self.game / "left4dead2.exe").read_bytes())
+        (self.game / "left4dead2.exe").unlink()
+        self.assertIsNone(_candidate(self.game, "unit"))
+        state = ModManagerCore(catalog, history_path=self.manager / "history.jsonl", game_running_fn=lambda: False).scan()
+        self.assertFalse(state["game_root_valid"])
 
 
 class DetectionTests(unittest.TestCase):
@@ -171,7 +184,7 @@ class DetectionTests(unittest.TestCase):
         self.assertEqual({Path(c["game_root"]) for c in candidates}, {game_a.resolve(), game_b.resolve()})
         for candidate in candidates:
             self.assertIn("appmanifest_550.acf", candidate["source"])
-            self.assertTrue((Path(candidate["game_root"]) / "left4dead2" / "left4dead2.exe").is_file())
+            self.assertTrue((Path(candidate["game_root"]) / "left4dead2.exe").is_file())
 
 
 class RebindTests(unittest.TestCase):

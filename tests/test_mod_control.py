@@ -85,6 +85,29 @@ class ModControlTests(unittest.TestCase):
         self.assertEqual(report["mods"]["g1"]["conflict_count"], 0)
         self.assertEqual(report["mods"]["g1"]["conflicts"], [])
 
+    def test_state_marks_manager_downloaded_mods_from_history(self):
+        history = self.root / "history.jsonl"
+        rows = [
+            {"time": "2026-12-28T20:00:00", "action": "download", "path": str(self.root / "inbox" / "a1.vpk")},
+            {"time": "2026-12-28T21:00:00", "action": "download", "path": str(self.root / "inbox" / "A1.vpk")},
+            {"time": "2026-12-28T22:00:00", "action": "download", "path": str(self.root / "inbox" / "b1.vpk")},
+            {"time": "2026-12-28T23:00:00", "action": "activate"},
+        ]
+        history.write_text("\n".join([json.dumps(row) for row in rows] + ["{not-json", ""]), encoding="utf-8")
+        rows_by_id = self.rows()
+        self.assertTrue(rows_by_id["a1"]["downloaded"])
+        self.assertEqual(rows_by_id["a1"]["downloaded_at"], "2026-12-28T21:00:00")
+        self.assertTrue(rows_by_id["b1"]["downloaded"])
+        self.assertFalse(rows_by_id["a2"]["downloaded"])
+        self.assertEqual(rows_by_id["a2"]["downloaded_at"], "")
+        # Appending another download must refresh the cached index.
+        with history.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps({
+                "time": "2026-12-28T23:30:00", "action": "download",
+                "path": str(self.root / "inbox" / "a2.vpk"),
+            }) + "\n")
+        self.assertTrue(self.rows()["a2"]["downloaded"])
+
     def test_toggle_from_off_sets_addonlist_and_custom_mode(self):
         result = self.control.set_enabled(self.core, "a1", True)
         self.assertTrue(result["changed"])

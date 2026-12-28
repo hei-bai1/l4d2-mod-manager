@@ -76,7 +76,7 @@ class StorageSettings:
         self.catalog_path = Path(catalog_path).resolve()
         self.settings_path = Path(settings_path).resolve() if settings_path else self.manager_dir / "storage_settings.json"
         self.lock = threading.RLock()
-        self.stored = {"schema": 1, "local_search_dirs": None, "original_inbox_path": None}
+        self.stored = {"schema": 1, "local_search_dirs": None, "original_inbox_path": None, "download_concurrency": 2}
         try:
             loaded = json.loads(self.settings_path.read_text(encoding="utf-8"))
             if isinstance(loaded, dict) and loaded.get("schema") == 1:
@@ -91,12 +91,26 @@ class StorageSettings:
         downloads = Path.home() / "Downloads"
         return [str(downloads)] if downloads.is_dir() else []
 
+    @staticmethod
+    def _normalize_download_concurrency(value) -> int:
+        try:
+            number = int(value)
+        except (TypeError, ValueError):
+            raise StorageError("同时下载数量只能是 1 到 4 之间的整数。", "BAD_CONCURRENCY") from None
+        if not 1 <= number <= 4:
+            raise StorageError("同时下载数量只能是 1 到 4 之间的整数。", "BAD_CONCURRENCY")
+        return number
+
     def get(self) -> dict:
         with self.lock:
             catalog = self._catalog()
             dirs = self.stored.get("local_search_dirs")
             if dirs is None:
                 dirs = self._default_search_dirs()
+            try:
+                concurrency = self._normalize_download_concurrency(self.stored.get("download_concurrency", 2))
+            except StorageError:
+                concurrency = 2
             return {
                 "ok": True, "schema": 1,
                 "inbox_path": str(catalog.get("inbox_path", "")),
@@ -105,7 +119,18 @@ class StorageSettings:
                 "original_inbox_path": str(self.stored.get("original_inbox_path") or catalog.get("inbox_path", "")),
                 "local_search_dirs": list(dirs),
                 "default_search_hint": str(Path.home() / "Downloads"),
+                "download_concurrency": concurrency,
             }
+
+    def set_download_concurrency(self, value) -> dict:
+        number = self._normalize_download_concurrency(value)
+        with self.lock:
+            self.stored["download_concurrency"] = number
+            try:
+                _atomic_json(self.settings_path, self.stored)
+            except OSError as exc:
+                raise StorageError(f"无法保存下载设置：{exc}", "SETTINGS_SAVE_FAILED") from exc
+            return self.get()
 
     def _validate_inbox(self, raw: str, catalog: dict) -> Path:
         path = _expand_directory(raw)

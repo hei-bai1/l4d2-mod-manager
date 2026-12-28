@@ -65,7 +65,7 @@ class UIMenuTests(unittest.TestCase):
             self.assertIn(f'id="{control}"', self.html)
         for option in ["今天", "1周", "1个月", "3个月", "6个月", "1年", "发布至今", "最受好评（发布至今）", "最近发行", "最新更新"]:
             self.assertIn(option, self.html)
-        for needle in ["function renderWorkshop()", "async function loadWorkshop(force = false)", "function openWorkshopDetail(item)", "async function queueWorkshopDownload(item)", 'api("/api/workshop/library")', '"/api/workshop/lookup"', 'api("/api/workshop/refresh", "POST", {})', "$(\"dlUrl\").value = item.file_url", "modDownloadIntent = true", "async function saveWorkshopKey()", "async function runWorkshopSearch(page = 1)", "function renderWorkshopSearch()", '"/api/workshop/settings", "POST", { api_key: key }', '"/api/workshop/search", "POST"']:
+        for needle in ["function renderWorkshop()", "async function loadWorkshop(force = false)", "function openWorkshopDetail(item)", "async function queueWorkshopDownload(item)", 'api("/api/workshop/library")', '"/api/workshop/lookup"', 'api("/api/workshop/refresh", "POST", {})', "async function saveWorkshopKey()", "async function runWorkshopSearch(page = 1)", "function renderWorkshopSearch()", '"/api/workshop/settings", "POST", { api_key: key }', '"/api/workshop/search", "POST"']:
             self.assertIn(needle, self.js)
         self.assertIn('id="wsKeyInput" type="password"', self.html)
         self.assertIn("input.value = \"\"", self.js)
@@ -99,6 +99,36 @@ class UIMenuTests(unittest.TestCase):
         for needle in [".ws-panel", ".ws-grid", ".ws-card", ".ws-detail-head", ".ws-detail-actions", ".mod-direct-details"]:
             self.assertIn(needle, self.css)
 
+    def test_downloader_queue_concurrency_and_batch_selection_are_wired(self):
+        for control in ["dlQueueList", "dlQueueSummary", "dlConcurrency", "dlClearFinished", "wsSearchBatch", "wsLibraryBatch", "downloadQueueBadge"]:
+            self.assertIn(f'id="{control}"', self.html)
+        for needle in [
+            "let downloadJobs = []", "function renderDownloadQueue()", "function renderDownloader()",
+            "function applyDownloadQueue(payload, announce = true)", "async function refreshDownloadQueue(announce = false)",
+            "async function createDownloadJob({", "async function changeDownloadConcurrency()", "async function clearFinishedDownloads()",
+            "async function enqueueDownload(config)", "function announceNewDownload(job)", 'origin: "workshop"', 'origin: "mod"',
+            "async function queueSelectedWorkshopItems(scope)", "function workshopPickMarkup(item, scope)",
+            "function renderWorkshopBatchBar(scope)", "function setAllWorkshopPicks(scope)",
+            'api("/api/download/jobs")', '"/api/download/concurrency"', '"/api/download/clear"',
+            "origin: \"batch\"", "data-dl-cancel", "data-dl-retry", "data-ws-pick", "data-ws-batch-action",
+            "downloadJobs.some(downloadActive)", "queue_position",
+        ]:
+            self.assertIn(needle, self.js)
+        self.assertNotIn("downloadBusy || downloadActive(downloadJob)", self.js)
+        self.assertNotIn("modDownloadIntent", self.js)
+        for needle in [
+            ".dl-queue-item", ".dl-queue-bar", ".dl-queue-action", ".ws-pick", ".ws-batch",
+            ".ws-card.is-picked", ".side-badge",
+        ]:
+            self.assertIn(needle, self.css)
+        self.assertIn("同时下载", self.html)
+        self.assertIn("批量下载", self.html)
+        for needle in ['preview_url: previewUrl || null', 'previewUrl: item.preview_url || ""',
+                       'previewUrl: previous.preview_url || ""']:
+            self.assertIn(needle, self.js)
+        app_py = (WEB.parent / "app.py").read_text(encoding="utf-8")
+        self.assertIn('preview_url=body.get("preview_url")', app_py)
+
     def test_crash_diagnostics_shows_automatic_local_log_scan_and_keeps_manual_import(self):
         self.assertIn('id="crashAutoScan"', self.html)
         self.assertIn('id="crashFile"', self.html)
@@ -107,6 +137,8 @@ class UIMenuTests(unittest.TestCase):
             self.assertIn(needle, self.js)
         for needle in [".crash-auto-scan", ".crash-auto-item.is-used", ".crash-auto-use", ".crash-auto-foot", ".crash-evidence-source"]:
             self.assertIn(needle, self.css)
+        for needle in ['quality === "path"', "材质路径命中", 'latest.source === "steam"', "exception_code", "exception_module", "oom_allocation", "heapsize_kb", "进程内存分配失败"]:
+            self.assertIn(needle, self.js)
 
     def test_storage_settings_and_local_mod_finder_ui_are_wired_to_backend(self):
         for control in ["storageDialog", "storageSettingsOpen", "dlStorageSettings", "storageInboxInput", "storageSearchDirs", "storageSaveBtn", "storageSaveAll", "storageResetBtn", "storageOpenInbox", "localScanBtn", "localScanResults", "localImportBar", "localSelectAll", "localImportBtn", "storageLibraryPath", "storageInboxSummary"]:
@@ -129,7 +161,67 @@ class UIMenuTests(unittest.TestCase):
             self.assertIn(f'id="{control}"', self.html)
         for needle in ['data-mod-details="${esc(mod.id)}"', 'class="mm-thumb', "/api/mod/thumb?id=${encodeURIComponent(mod.id)}", 'api("/api/mod/details", "POST", { id })', "function renderModDetail(data)", "async function openModDetail(id)", "功能 / 内容组成", "addoninfo", "内部文件", "识别到的替换槽位", "这个 VPK 没有包含可读的 addoninfo 简介"]:
             self.assertIn(needle, self.js)
+        # The list must ask the server even when catalog has no separate jpg:
+        # embedded addonimage.jpg fallback is resolved server-side.
+        self.assertIn('<img src="/api/mod/thumb?id=${encodeURIComponent(mod.id)}" alt="" loading="lazy">', self.js)
+        self.assertNotIn("mod.jpg_filename ? `<img", self.js)
+        app_py = (WEB.parent / "app.py").read_text(encoding="utf-8")
+        for needle in ['thumb = MOD_INFO.thumbnail(CORE, ident, fetch_remote=False)',
+                       'self.send_response(302)', 'self.send_header("Location", remote)',
+                       '".gif": "image/gif", ".webp": "image/webp"',
+                       'MOD_INFO.warm_thumbnail(CORE, ident)']:
+            self.assertIn(needle, app_py)
+        details_py = (WEB.parent / "mod_details.py").read_text(encoding="utf-8")
+        for needle in ['def warm_thumbnail(self, core, ident: str) -> bool:',
+                       'for ext in (".jpg", ".png", ".gif", ".webp")',
+                       '"thumbnail_available": bool(thumb or remote_preview)']:
+            self.assertIn(needle, details_py)
         for needle in [".mm-thumb", ".mm-thumb img", ".mm-info", ".mod-detail-dialog", ".mod-detail-hero", ".mod-detail-description", ".mod-resource-grid", ".mod-detail-conflicts"]:
+            self.assertIn(needle, self.css)
+
+    def test_game_root_validation_is_shared_and_rebind_shows_candidates_and_diagnostics(self):
+        setup_html = (WEB / "setup.html").read_text(encoding="utf-8")
+        setup_js = (WEB / "setup.js").read_text(encoding="utf-8")
+        path_js = (WEB / "game-path-ui.js").read_text(encoding="utf-8")
+        path_css = (WEB / "game-path.css").read_text(encoding="utf-8")
+        app_py = (WEB.parent / "app.py").read_text(encoding="utf-8")
+        for needle in ['id="setupPathCheck"', 'id="setupDiagnostics"', 'id="setupDiagnosticsBody"',
+                       'game-path-ui.js', 'game-path.css', 'left4dead2.exe', 'appmanifest_550.acf']:
+            self.assertIn(needle, setup_html)
+        for needle in ['/api/game/validate', 'window.L4D2PathUI', 'renderDiagnostics(detected)',
+                       'schedulePathCheck(', 'pathUI.renderCheck(data.check)',
+                       'updateDerived(false, data.check.root)']:
+            self.assertIn(needle, setup_js)
+        for control in ["rebindDetectBtn", "rebindDetectedNote", "rebindCandidateList",
+                        "rebindPathCheck", "rebindDiagnostics", "rebindDiagnosticsBody"]:
+            self.assertIn(f'id="{control}"', self.html)
+        for needle in ["game-path-ui.js", "game-path.css", 'api("/api/game/validate", "POST", { game_root: raw })',
+                       "function renderRebindDetection(", "function scheduleRebindCheck(",
+                       "loadRebindDetection(", 'id="rebindCandidateList"',
+                       "Array.isArray(state.game_root_issues)", "game_root_issues"]:
+            self.assertIn(needle, self.html + self.js)
+        for needle in ["function renderCheck(check)", "function renderDiagnostics(detected)",
+                       "function escapeHtml(value)", "window.L4D2PathUI = Object.freeze",
+                       'kind === "manifest"', "manifest_checks"]:
+            self.assertIn(needle, path_js)
+        for needle in [".game-check.is-valid", ".game-check.is-invalid", ".game-diag-list",
+                       ".game-diag-empty", ".rebind-candidate-list"]:
+            self.assertIn(needle, path_css)
+        self.assertIn('path not in ("/api/setup/initialize", "/api/game/validate")', app_py)
+        self.assertIn('"/game-path-ui.js": ("game-path-ui.js", "application/javascript; charset=utf-8")', app_py)
+        self.assertIn('"/game-path.css": ("game-path.css", "text/css; charset=utf-8")', app_py)
+
+    def test_mod_manager_has_dynamic_count_and_manager_downloaded_filter(self):
+        self.assertIn('id="modHeaderCount"', self.html)
+        self.assertNotIn('>73<span>MODS</span>', self.html)
+        self.assertIn('<option value="downloaded">管理器下载的</option>', self.html)
+        self.assertIn('aria-label="按启用状态或下载来源筛选"', self.html)
+        for needle in ['$("modHeaderCount").textContent = state.total_mod_count;',
+                       'option.value === "downloaded"', "downloadOption.textContent",
+                       'status === "downloaded" ? Boolean(mod.downloaded)',
+                       'class="mm-origin"', "mod.downloaded ?"]:
+            self.assertIn(needle, self.js)
+        for needle in [".mm-origin {", ".view-head-mark b { font-weight: inherit; }"]:
             self.assertIn(needle, self.css)
 
 

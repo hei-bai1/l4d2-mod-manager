@@ -9,6 +9,7 @@ import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -110,8 +111,8 @@ class DownloaderTests(unittest.TestCase):
         self.servers.append(server)
         return f"http://127.0.0.1:{server.server_address[1]}"
 
-    def manager(self) -> DownloadManager:
-        mgr = DownloadManager(self.root / "default", history_path=self.root / "history.jsonl")
+    def manager(self, max_concurrent: int = 2) -> DownloadManager:
+        mgr = DownloadManager(self.root / "default", history_path=self.root / "history.jsonl", max_concurrent=max_concurrent)
         self.managers.append(mgr)
         return mgr
 
@@ -253,6 +254,152 @@ class DownloaderTests(unittest.TestCase):
         for url in ("file:///etc/passwd", "ftp://example.com/a", "", "javascript:alert(1)"):
             with self.assertRaises(DownloadError):
                 mgr.start(url)
+
+    def test_queue_runs_only_the_configured_number_of_jobs_and_starts_waiters(self):
+        mgr = self.manager(max_concurrent=2)
+        out = self.root / "queue-out"
+        gate = threading.Event()
+        two_started = threading.Event()
+        started = []
+        lock = threading.Lock()
+
+        def fake_run(ident):
+            with lock:
+                started.append(ident)
+                if len(started) == 2:
+                    two_started.set()
+            gate.wait(5)
+            mgr._update(ident, status="completed", phase="下载完成", percent=100.0, finished_at="test")
+
+        with mock.patch.object(mgr, "_run", side_effect=fake_run):
+            ids = [mgr.start(f"http://example.test/{i}.vpk", directory=str(out), filename=f"{i}.vpk", origin="batch")["id"] for i in range(3)]
+            self.assertTrue(two_started.wait(3), "first two queued jobs did not start")
+            self.assertEqual(len(started), 2)
+            third = mgr.snapshot(ids[2])
+            self.assertEqual(third["status"], "queued")
+            self.assertEqual(third["queue_position"], 1)
+            listing = mgr.list_jobs()
+            self.assertEqual(listing["max_concurrent"], 2)
+            self.assertEqual(listing["queued_count"], 1)
+            self.assertEqual([job["id"] for job in listing["jobs"] if job["status"] == "queued"], [ids[2]])
+            self.assertEqual(listing["jobs"][-1]["origin"], "batch")
+            gate.set()
+            deadline = time.time() + 3
+            while time.time() < deadline and mgr.snapshot(ids[2])["status"] != "completed":
+                time.sleep(0.03)
+            self.assertEqual(mgr.snapshot(ids[2])["status"], "completed")
+            self.assertEqual(set(started), set(ids))
+            self.assertEqual(mgr.list_jobs()["queued_count"], 0)
+
+    def test_cancelling_a_queued_job_is_immediate_and_raising_concurrency_starts_another(self):
+        mgr = self.manager(max_concurrent=1)
+        out = self.root / "queue-cancel-out"
+        gate = threading.Event()
+        one_started = threading.Event()
+        two_started = threading.Event()
+        started = []
+        lock = threading.Lock()
+
+        def fake_run(ident):
+            with lock:
+                started.append(ident)
+                if len(started) == 1:
+                    one_started.set()
+                if len(started) == 2:
+                    two_started.set()
+            gate.wait(5)
+            mgr._update(ident, status="cancelled", phase="已取消", finished_at="test")
+
+        with mock.patch.object(mgr, "_run", side_effect=fake_run):
+            first = mgr.start("http://example.test/first.vpk", directory=str(out))["id"]
+            second = mgr.start("http://example.test/second.vpk", directory=str(out))["id"]
+            third = mgr.start("http://example.test/third.vpk", directory=str(out))["id"]
+            self.assertTrue(one_started.wait(3))
+            self.assertEqual(mgr.snapshot(second)["status"], "queued")
+            cancelled = mgr.cancel(second)
+            self.assertEqual(cancelled["status"], "cancelled")
+            self.assertEqual(mgr.snapshot(third)["queue_position"], 1)
+            self.assertEqual(mgr.set_max_concurrent(2), 2)
+            self.assertTrue(two_started.wait(3), "raising concurrency did not start a waiting job")
+            self.assertNotIn(second, started)
+            self.assertIn(third, started)
+            gate.set()
+            deadline = time.time() + 3
+            while time.time() < deadline and any(mgr.snapshot(ident)["status"] not in {"completed", "error", "cancelled"} for ident in (first, third)):
+                time.sleep(0.03)
+            self.assertEqual(mgr.snapshot(first)["status"], "cancelled")
+            self.assertEqual(mgr.snapshot(third)["status"], "cancelled")
+            removed = mgr.clear_finished()
+            self.assertGreaterEqual(removed, 3)
+            self.assertEqual(mgr.list_jobs()["jobs"], [])
+
+    def test_workshop_preview_is_saved_next_to_vpk_and_failures_do_not_fail_the_download(self):
+        payload = b"VPK-PREVIEW-TEST" * 800
+        base = self.serve(payload, False)
+        mgr = self.manager()
+        out = self.root / "preview-out"
+        preview = b"\xff\xd8\xff\xe0workshop-preview"
+        preview_url = "https://images.steamusercontent.com/ugc/123/preview.jpg"
+        with mock.patch("downloader.fetch_image", return_value=(preview, "https://cdn.steamusercontent.com/ugc/123/preview.jpg")) as fetch:
+            job = mgr.start(base + "/mod", directory=str(out), filename="mod.vpk", connections=1,
+                            origin="workshop", preview_url=preview_url)
+            done = self.wait_done(mgr, job["id"])
+        self.assertEqual(done["status"], "completed", done)
+        self.assertEqual((out / "mod.vpk").read_bytes(), payload)
+        self.assertEqual((out / "mod.jpg").read_bytes(), preview)
+        self.assertEqual(done["preview_filename"], "mod.jpg")
+        self.assertEqual(Path(done["preview_path"]), out / "mod.jpg")
+        self.assertEqual(done["preview_error"], None)
+        self.assertEqual(fetch.call_count, 1)
+        self.assertEqual(fetch.call_args.args[0], preview_url)
+        self.assertEqual(fetch.call_args.kwargs.get("timeout"), 4)
+
+        # A preview failure leaves the VPK successful and never creates a partial jpg.
+        with mock.patch("downloader.fetch_image", return_value=None):
+            job = mgr.start(base + "/mod2", directory=str(out), filename="no-preview.vpk", connections=1,
+                            origin="workshop", preview_url=preview_url)
+            failed = self.wait_done(mgr, job["id"])
+        self.assertEqual(failed["status"], "completed", failed)
+        self.assertTrue((out / "no-preview.vpk").is_file())
+        self.assertFalse((out / "no-preview.jpg").exists())
+        self.assertTrue(failed["preview_error"])
+
+        # Untrusted preview URLs are dropped before any network request.
+        with mock.patch("downloader.fetch_image") as forbidden:
+            job = mgr.start(base + "/mod3", directory=str(out), filename="untrusted.vpk", connections=1,
+                            preview_url="http://evil.example/preview.jpg")
+            done = self.wait_done(mgr, job["id"])
+            forbidden.assert_not_called()
+        self.assertEqual(done["status"], "completed", done)
+        self.assertIsNone(done["preview_url"])
+        self.assertFalse((out / "untrusted.jpg").exists())
+
+    def test_slow_preview_fetch_never_holds_the_vpk_job_at_100_percent(self):
+        base = self.serve(b"VPK-SLOW-PREVIEW" * 500, False)
+        mgr = self.manager()
+        out = self.root / "slow-preview-out"
+        entered = threading.Event()
+        release = threading.Event()
+
+        def slow_fetch(url, timeout=0):
+            entered.set()
+            release.wait(5)
+            return (b"\xff\xd8\xff\xe0late-preview", "https://cdn.steamusercontent.com/ugc/1/p.jpg")
+
+        with mock.patch("downloader.fetch_image", side_effect=slow_fetch):
+            job = mgr.start(base + "/slow", directory=str(out), filename="slow.vpk", connections=1,
+                            origin="batch", preview_url="https://images.steamusercontent.com/ugc/1/p.jpg")
+            self.assertTrue(entered.wait(2), "preview worker did not start")
+            started = time.time()
+            done = self.wait_done(mgr, job["id"], timeout=3)
+            elapsed = time.time() - started
+            release.set()
+            time.sleep(0.05)
+        self.assertEqual(done["status"], "completed", done)
+        self.assertLess(elapsed, 2.5, "VPK job waited for the slow preview source")
+        self.assertTrue((out / "slow.vpk").is_file())
+        self.assertFalse((out / "slow.jpg").exists())
+        self.assertIn("后台", done["preview_error"] or "")
 
 
 if __name__ == "__main__":

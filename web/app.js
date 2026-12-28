@@ -23,9 +23,16 @@
   let toastTimer = null;
   let orgPreview = null;
   let orgScanning = false;
+  let downloadJobs = [];
   let downloadJob = null;
+  let downloadJobId = null;
   let downloadTimer = null;
   let downloadBusy = false;
+  let downloadQueueBusy = false;
+  let downloadPolling = false;
+  let downloadConcurrency = 2;
+  let downloadKnownStatus = new Map();
+  let downloadAutoOrganizePending = false;
   let crashReport = null;
   let crashBusy = false;
   let crashAutoLogs = [];
@@ -43,12 +50,16 @@
   let workshopSearchBusy = false;
   let workshopSearchCategory = "all";
   let workshopSearchSubcategory = "all";
+  let workshopSearchPicks = new Map();
+  let workshopLibraryPicks = new Map();
+  let workshopBatchBusy = false;
   let workshopRich = null;
   let workshopRichRequest = 0;
   let workshopTranslations = new Map();
   let activeView = "schemes";
-  let modDownloadIntent = false;
   let storageInfo = null;
+  let rebindCheckSeq = 0;
+  let rebindCheckTimer = null;
   let storageWorking = false;
   let localScanBusy = false;
   let localScanData = null;
@@ -203,7 +214,10 @@
     const messages = [];
     const a = state.anomalies;
     const invalidRoot = state.game_root_valid === false;
-    if (invalidRoot) messages.push(`当前绑定的游戏目录里找不到 left4dead2\\left4dead2.exe（绑定目录：${state.game_root}）。如果你启动的是另一份游戏，模组不会出现在游戏的“附加内容”里，请点“更改游戏目录”重新绑定。`);
+    if (invalidRoot) {
+      const reasons = Array.isArray(state.game_root_issues) ? state.game_root_issues.map((issue) => issue.message).filter(Boolean) : [];
+      messages.push(`当前绑定的游戏目录无效（绑定目录：${state.game_root}）。${reasons.length ? `原因：${reasons.join(" ")}` : "找不到 left4dead2.exe 或 left4dead2 文件夹。"} 如果你启动的是另一份游戏，模组不会出现在游戏的“附加内容”里，请点“更改游戏目录”重新绑定。`);
+    }
     if (state.game_running) messages.push("检测到《求生之路2》正在运行。请先完全退出游戏（只退回主菜单不够），再启用、切换或停用模组。");
     if (a.foreign_vpks.length) messages.push(`addons 顶层有非本管理器管理的 VPK：${a.foreign_vpks.join("、")}。为避免冲突，切换已暂停；这些文件不会被删除。`);
     if (a.modified.length) messages.push(`这些文件的大小与清单不符：${a.modified.join("、")}。它们不会自动移动，请检查是否被替换或损坏。`);
@@ -220,12 +234,94 @@
     $("alertText").textContent = messages.join(" ");
   }
 
+  function showRebindPathCheck(html, valid = null) {
+    const box = $("rebindPathCheck");
+    if (!html) {
+      box.hidden = true;
+      box.innerHTML = "";
+      box.dataset.valid = "";
+      return;
+    }
+    box.innerHTML = html;
+    box.hidden = false;
+    box.dataset.valid = valid === null ? "" : (valid ? "1" : "0");
+  }
+
+  async function validateRebindPath() {
+    const raw = $("rebindPathInput").value;
+    const seq = ++rebindCheckSeq;
+    if (!raw.trim()) { showRebindPathCheck(""); return; }
+    try {
+      const data = await api("/api/game/validate", "POST", { game_root: raw });
+      if (seq !== rebindCheckSeq) return;
+      showRebindPathCheck(window.L4D2PathUI.renderCheck(data.check), data.check.valid);
+    } catch (error) {
+      if (seq !== rebindCheckSeq) return;
+      showRebindPathCheck(`<div class="game-check is-invalid"><div class="game-check-head is-bad"><span class="game-check-badge">!</span><strong>无法校验这个路径</strong></div><p class="game-check-hint">${window.L4D2PathUI.escapeHtml(error.message || String(error))}</p></div>`, false);
+    }
+  }
+
+  function scheduleRebindCheck(delay = 220) {
+    window.clearTimeout(rebindCheckTimer);
+    rebindCheckTimer = window.setTimeout(validateRebindPath, delay);
+  }
+
+  function renderRebindDetection(detected, prefill = false) {
+    const candidates = detected && Array.isArray(detected.candidates) ? detected.candidates : [];
+    const select = $("rebindCandidateList");
+    select.innerHTML = "";
+    candidates.forEach((item) => {
+      const option = document.createElement("option");
+      option.value = item.game_root;
+      option.textContent = `${item.game_root} — ${item.source || "检测结果"}`;
+      select.appendChild(option);
+    });
+    select.hidden = !candidates.length;
+    const diagnosticsHtml = window.L4D2PathUI.renderDiagnostics(detected || {});
+    $("rebindDiagnosticsBody").innerHTML = diagnosticsHtml;
+    $("rebindDiagnostics").hidden = !diagnosticsHtml;
+    if (!detected || !detected.found) {
+      $("rebindDetectedNote").textContent = "没有自动找到完整安装；可在下方手动粘贴路径。";
+    } else if (candidates.length > 1) {
+      $("rebindDetectedNote").textContent = `找到 ${candidates.length} 个完整安装，请选择你实际启动的那一个。`;
+    } else {
+      $("rebindDetectedNote").textContent = `找到 1 个完整安装（${detected.source || "自动检测"}）。`;
+    }
+    if (prefill && candidates.length === 1 && !$("rebindPathInput").value.trim()) {
+      $("rebindPathInput").value = candidates[0].game_root;
+      scheduleRebindCheck(0);
+    }
+  }
+
+  async function loadRebindDetection(prefill = false) {
+    $("rebindDetectedNote").textContent = "正在自动检测…";
+    try {
+      const data = await api("/api/setup/status");
+      if (!rebindDialog.open) return;
+      renderRebindDetection(data.detected || {}, prefill);
+    } catch (error) {
+      if (!rebindDialog.open) return;
+      $("rebindDetectedNote").textContent = "读取自动检测结果失败，可在下方手动填写路径。";
+      $("rebindCandidateList").hidden = true;
+      $("rebindDiagnostics").hidden = true;
+      $("rebindDiagnosticsBody").innerHTML = "";
+    }
+  }
+
   function openRebindDialog() {
     if (rebindDialog.open) return;
     $("rebindCurrentPath").textContent = currentState && currentState.game_root
       ? currentState.game_root
       : "（当前绑定目录无法读取，请直接填写新的游戏根目录）";
     $("rebindPathInput").value = "";
+    rebindCheckSeq += 1;
+    window.clearTimeout(rebindCheckTimer);
+    showRebindPathCheck("");
+    $("rebindCandidateList").innerHTML = "";
+    $("rebindCandidateList").hidden = true;
+    $("rebindDetectedNote").textContent = "正在查找 Steam 安装…";
+    $("rebindDiagnosticsBody").innerHTML = "";
+    $("rebindDiagnostics").hidden = true;
     $("rebindError").hidden = true;
     $("rebindError").textContent = "";
     $("rebindConfirmBtn").disabled = false;
@@ -233,6 +329,7 @@
     $("rebindCancel").disabled = false;
     $("rebindConfirmBtn").textContent = "保存并重新绑定";
     rebindDialog.showModal();
+    loadRebindDetection(Boolean(currentState && currentState.game_root_valid === false));
     window.setTimeout(() => $("rebindPathInput").focus(), 40);
   }
 
@@ -679,6 +776,164 @@
     return norm(job.directory) === norm(currentState.inbox_path);
   }
 
+  function downloadFinished(job) {
+    return Boolean(job && ["completed", "error", "cancelled"].includes(job.status));
+  }
+
+  function downloadDisplayName(job) {
+    if (!job) return "下载任务";
+    if (job.filename) return job.filename;
+    if (job.requested_filename) return job.requested_filename;
+    try {
+      const tail = new URL(job.url).pathname.split("/").filter(Boolean).pop();
+      return tail ? decodeURIComponent(tail) : (job.url || "下载任务");
+    } catch (_) {
+      return job.url || "下载任务";
+    }
+  }
+
+  function downloadStatusText(job) {
+    if (!job) return "";
+    if (job.status === "queued") return `排队第 ${job.queue_position || "…"} 位 · 轮到后自动开始`;
+    if (job.status === "probing") return "正在连接服务器并探测分段支持…";
+    if (job.status === "downloading") {
+      const bits = [];
+      if (job.percent !== null && job.percent !== undefined) bits.push(`${Number(job.percent).toFixed(1)}%`);
+      if (job.total_bytes) bits.push(`${formatData(job.bytes_downloaded)} / ${formatData(job.total_bytes)}`);
+      else if (job.bytes_downloaded) bits.push(`已下载 ${formatData(job.bytes_downloaded)}`);
+      if (job.speed_bps) bits.push(formatSpeed(job.speed_bps));
+      return bits.join(" · ") || "正在下载…";
+    }
+    if (job.status === "cancelling") return "正在取消并清理临时文件…";
+    if (job.status === "completed") return `已完成${job.total_bytes ? ` · ${formatData(job.total_bytes)}` : ""}`;
+    if (job.status === "error") return `失败${job.error ? ` · ${job.error}` : ""}`;
+    if (job.status === "cancelled") return "已取消 · 临时文件已清理";
+    return job.phase || "";
+  }
+
+  function rememberDownloadJob(job) {
+    if (!job || !job.id) return;
+    const index = downloadJobs.findIndex((item) => item.id === job.id);
+    if (index >= 0) downloadJobs[index] = job;
+    else downloadJobs.push(job);
+    downloadKnownStatus.set(job.id, job.status);
+  }
+
+  function renderDownloadQueue() {
+    const list = $("dlQueueList");
+    const select = $("dlConcurrency");
+    if (!list || !select) return;
+    const running = downloadJobs.filter((job) => ["probing", "downloading", "cancelling"].includes(job.status)).length;
+    const queued = downloadJobs.filter((job) => job.status === "queued").length;
+    const completed = downloadJobs.filter((job) => job.status === "completed").length;
+    const failed = downloadJobs.filter((job) => job.status === "error").length;
+    const finished = downloadJobs.filter(downloadFinished).length;
+    const summary = [];
+    if (running) summary.push(`正在下载 ${running} 个`);
+    if (queued) summary.push(`排队 ${queued} 个`);
+    if (completed) summary.push(`已完成 ${completed} 个`);
+    if (failed) summary.push(`失败 ${failed} 个`);
+    $("dlQueueSummary").textContent = downloadJobs.length
+      ? `${summary.join(" · ")}${queued ? `。当前最多同时下载 ${downloadConcurrency} 个，提高并发数可让等待任务提前开始。` : "。"}`
+      : "暂无下载任务。输入下载地址后会自动开始；超过并发数的任务会排队。";
+    if (document.activeElement !== select) select.value = String(downloadConcurrency);
+    select.disabled = downloadQueueBusy;
+    const clear = $("dlClearFinished");
+    clear.disabled = !finished || downloadQueueBusy;
+    clear.textContent = downloadQueueBusy ? "处理中…" : (finished ? `清除已完成 (${finished})` : "清除已完成");
+    const ordered = [
+      ...downloadJobs.filter((job) => ["probing", "downloading", "cancelling"].includes(job.status)),
+      ...downloadJobs.filter((job) => job.status === "queued").sort((a, b) => (a.queue_position || 999) - (b.queue_position || 999)),
+      ...downloadJobs.filter(downloadFinished).reverse(),
+    ];
+    list.innerHTML = ordered.map((job) => {
+      const active = downloadActive(job);
+      const hasPercent = job.percent !== null && job.percent !== undefined;
+      const percent = hasPercent ? Math.max(0, Math.min(100, Number(job.percent))) : null;
+      const showBar = percent !== null && !["queued", "completed", "cancelled"].includes(job.status);
+      const bar = showBar ? `<progress class="dl-queue-bar" max="100" value="${percent.toFixed(1)}"></progress>` : "";
+      const action = active
+        ? `<button type="button" class="dl-queue-action is-danger" data-dl-cancel="${esc(job.id)}"${job.status === "cancelling" ? " disabled" : ""}>${job.status === "cancelling" ? "取消中…" : "取消"}</button>`
+        : `<button type="button" class="dl-queue-action" data-dl-retry="${esc(job.id)}"${downloadBusy ? " disabled" : ""}>再次下载</button>`;
+      return `<div class="dl-queue-item is-${esc(job.status)}${job.id === downloadJobId ? " is-selected" : ""}">
+        <button type="button" class="dl-queue-main" data-dl-focus="${esc(job.id)}" aria-pressed="${job.id === downloadJobId}" title="${esc(downloadDisplayName(job))}">
+          <span class="dl-queue-dot" aria-hidden="true"></span>
+          <span class="dl-queue-info"><strong class="dl-queue-name">${esc(downloadDisplayName(job))}</strong><span class="dl-queue-status">${esc(downloadStatusText(job))}</span>${bar}</span>
+          <span class="dl-queue-percent">${percent !== null && job.status !== "queued" ? `${Math.round(percent)}%` : ""}</span>
+        </button>
+        ${action}
+      </div>`;
+    }).join("");
+  }
+
+  function renderDownloader() {
+    if (!downloadJobId || !downloadJobs.some((job) => job.id === downloadJobId)) {
+      const active = downloadJobs.find(downloadActive);
+      downloadJobId = active ? active.id : (downloadJobs.length ? downloadJobs[downloadJobs.length - 1].id : null);
+    }
+    downloadJob = downloadJobId ? downloadJobs.find((job) => job.id === downloadJobId) || null : null;
+    renderDownload(downloadJob);
+    renderDownloadQueue();
+    const pending = downloadJobs.filter(downloadActive).length;
+    const badge = $("downloadQueueBadge");
+    if (badge) {
+      badge.hidden = pending === 0;
+      badge.textContent = pending > 99 ? "99+" : String(pending);
+    }
+  }
+
+  function applyDownloadQueue(payload, announce = true) {
+    const incoming = Array.isArray(payload && payload.jobs) ? payload.jobs : [];
+    const completed = [];
+    const failed = [];
+    if (announce) {
+      for (const job of incoming) {
+        const previous = downloadKnownStatus.get(job.id);
+        if (previous && previous !== job.status) {
+          if (job.status === "completed") completed.push(job);
+          else if (job.status === "error") failed.push(job);
+        }
+      }
+    }
+    downloadKnownStatus = new Map(incoming.map((job) => [job.id, job.status]));
+    downloadJobs = incoming;
+    const concurrency = Number(payload && payload.max_concurrent);
+    if (Number.isFinite(concurrency) && concurrency >= 1 && concurrency <= 4) downloadConcurrency = concurrency;
+    if (downloadJobId && !downloadJobs.some((job) => job.id === downloadJobId)) downloadJobId = null;
+    renderDownloader();
+    if (announce) {
+      if (completed.length === 1) showToast("下载完成", `${downloadDisplayName(completed[0])} 已保存到 ${completed[0].directory}`);
+      else if (completed.length > 1) showToast("批量下载完成", `${completed.length} 个任务已完成；可在下载队列逐个查看结果。`);
+      if (failed.length) showToast("下载失败", failed.length === 1 ? (failed[0].error || "请检查下载地址后重试。") : `${failed.length} 个任务失败，可在下载队列查看原因。`, "error");
+      for (const job of completed) {
+        if (["mod", "workshop", "batch"].includes(job.origin) && String(job.filename || "").toLowerCase().endsWith(".vpk") && downloadInInbox(job)) {
+          downloadAutoOrganizePending = true;
+        }
+      }
+      if (downloadAutoOrganizePending && !downloadJobs.some(downloadActive) && !organizeDialog.open) {
+        downloadAutoOrganizePending = false;
+        showToast("模组 VPK 下载完成", "正在打开自动整理预览，请检查冲突结果后再应用。");
+        window.setTimeout(() => { if (!organizeDialog.open) openOrganizer(); }, 450);
+      }
+    }
+    scheduleDownloadPoll(320);
+  }
+
+  async function refreshDownloadQueue(announce = false) {
+    if (downloadPolling) return null;
+    downloadPolling = true;
+    try {
+      const data = await api("/api/download/jobs");
+      applyDownloadQueue(data, announce);
+      return data;
+    } catch (_) {
+      scheduleDownloadPoll(1200);
+      return null;
+    } finally {
+      downloadPolling = false;
+    }
+  }
+
   function renderStorageInfo() {
     if (!storageInfo) return;
     $("storageInboxInput").value = storageInfo.inbox_path || "";
@@ -713,8 +968,8 @@
   async function saveStorageSettings(silent = false) {
     if (storageWorking) return false;
     if (!storageInfo) return false;
-    if (downloadActive(downloadJob)) {
-      showToast("下载正在进行", "请等待当前下载完成或取消后再修改默认存放目录。", "error");
+    if (downloadJobs.some(downloadActive)) {
+      showToast("下载正在进行", "请等待全部下载完成或取消后再修改默认存放目录。", "error");
       return false;
     }
     const inbox = $("storageInboxInput").value.trim();
@@ -810,7 +1065,7 @@
 
   async function importSelectedLocalMods() {
     if (localScanBusy || storageWorking || !localScanData || !storageInfo) return;
-    if (downloadActive(downloadJob)) { showToast("下载正在进行", "请等当前下载完成或取消后再导入本地模组。", "error"); return; }
+    if (downloadJobs.some(downloadActive)) { showToast("下载正在进行", "请等全部下载完成或取消后再导入本地模组。", "error"); return; }
     const selected = [...localScanSelected].filter((i) => i >= 0 && i < localScanData.items.length).map((i) => localScanData.items[i].path);
     if (!selected.length) { showToast("还没有选择", "请勾选要复制到收件目录的本地 VPK。", "error"); return; }
     storageDialog.close();
@@ -844,35 +1099,28 @@
   }
 
   function showDownloadError(message) {
-    downloadJob = null;
-    $("dlProgress").hidden = false;
-    $("dlProgress").classList.remove("is-done");
-    $("dlProgress").classList.add("is-error");
-    $("dlStatusTitle").textContent = "无法开始下载";
-    $("dlPercent").textContent = "";
-    $("dlBar").removeAttribute("value");
-    $("dlBar").value = 0;
-    $("dlBytes").textContent = "";
-    $("dlSpeed").textContent = "";
-    $("dlThreads").textContent = "";
-    $("dlMessage").className = "dl-message is-error";
-    $("dlMessage").textContent = message;
-    $("dlCancel").hidden = true;
-    $("dlOrganize").hidden = true;
-    $("dlStart").disabled = false;
-    $("dlStart").textContent = "开始下载";
-    ["dlUrl", "dlDir", "dlFilename", "dlConnections", "dlDefaultDir"].forEach((id) => { $(id).disabled = false; });
+    showToast("无法加入下载队列", message || "请检查下载设置。", "error");
   }
 
   function renderDownload(job) {
-    downloadJob = job;
-    if (!job) return;
-    const active = downloadActive(job);
+    downloadJob = job || null;
     const progress = $("dlProgress");
+    if (!job) {
+      progress.hidden = true;
+      progress.classList.remove("is-done", "is-error");
+      $("dlCancel").hidden = true;
+      $("dlOrganize").hidden = true;
+      ["dlUrl", "dlDir", "dlFilename", "dlConnections", "dlDefaultDir"].forEach((id) => { $(id).disabled = downloadBusy; });
+      $("dlStart").disabled = downloadBusy;
+      $("dlStart").textContent = downloadBusy ? "正在加入…" : "加入下载队列";
+      return;
+    }
+    const active = downloadActive(job);
     progress.hidden = false;
     progress.classList.toggle("is-done", job.status === "completed");
     progress.classList.toggle("is-error", job.status === "error");
     const titles = {
+      queued: "排队等待空闲下载位…",
       probing: "正在连接并探测服务器…", downloading: job.threads_used > 1 ? "多线程分段下载中…" : "正在下载…",
       cancelling: "正在取消…", cancelled: "下载已取消", completed: "下载完成", error: "下载失败",
     };
@@ -892,7 +1140,9 @@
       : (job.bytes_downloaded ? `已下载 ${formatData(job.bytes_downloaded)}` : "");
     const speed = formatSpeed(job.speed_bps);
     $("dlSpeed").textContent = speed ? `${job.status === "completed" ? "平均速度" : "速度"} ${speed}` : "";
-    if (active) {
+    if (job.status === "queued") {
+      $("dlThreads").textContent = `等待并发下载位（第 ${job.queue_position || "…"} 位）`;
+    } else if (active) {
       $("dlThreads").textContent = job.status === "probing" ? "正在探测 Range 支持…" : (job.threads_used > 1 ? `${job.threads_used} 线程分段` : "单线程");
     } else if (job.status === "completed" && job.elapsed_seconds) {
       $("dlThreads").textContent = `${job.threads_used > 1 ? job.threads_used + " 线程分段" : "单线程"} · 用时 ${Number(job.elapsed_seconds).toFixed(1)} 秒`;
@@ -903,7 +1153,9 @@
     message.className = "dl-message" + (job.status === "completed" ? " is-success" : job.status === "error" ? " is-error" : "");
     const inInbox = downloadInInbox(job);
     const isVpk = String(job.filename || "").toLowerCase().endsWith(".vpk");
-    if (job.status === "completed") {
+    if (job.status === "queued") {
+      message.textContent = `当前最多同时下载 ${downloadConcurrency} 个任务，前面的任务完成或取消后会自动开始。`;
+    } else if (job.status === "completed") {
       message.textContent = `已保存到：${job.path}${inInbox ? (isVpk ? " · 已放进待导入目录，可以直接自动整理。" : " · 文件在待导入目录；自动整理只接收有效 VPK，压缩包请先解压。") : ""}`;
     } else if (job.status === "error") {
       message.textContent = job.error || "下载失败。";
@@ -914,53 +1166,56 @@
     } else {
       message.textContent = "";
     }
-    ["dlUrl", "dlDir", "dlFilename", "dlConnections", "dlDefaultDir"].forEach((id) => { $(id).disabled = active || downloadBusy; });
-    $("dlStart").disabled = active || downloadBusy;
-    $("dlStart").textContent = active ? "下载中…" : (job.status === "completed" || job.status === "error" || job.status === "cancelled" ? "再次下载" : "开始下载");
+    ["dlUrl", "dlDir", "dlFilename", "dlConnections", "dlDefaultDir"].forEach((id) => { $(id).disabled = downloadBusy; });
+    $("dlStart").disabled = downloadBusy;
+    $("dlStart").textContent = downloadBusy ? "正在加入…" : "加入下载队列";
     $("dlCancel").hidden = !active;
-    $("dlCancel").disabled = job.status === "cancelling" || downloadBusy;
-    $("dlCancel").textContent = job.status === "cancelling" ? "取消中…" : "取消下载";
+    $("dlCancel").disabled = job.status === "cancelling";
+    $("dlCancel").textContent = job.status === "cancelling" ? "取消中…" : (job.status === "queued" ? "取消排队" : "取消当前任务");
     $("dlOrganize").hidden = !(job.status === "completed" && inInbox && isVpk);
   }
 
   function scheduleDownloadPoll(delay = 320) {
     window.clearTimeout(downloadTimer);
-    if (downloadActive(downloadJob)) downloadTimer = window.setTimeout(pollDownload, delay);
+    if (downloadJobs.some(downloadActive)) downloadTimer = window.setTimeout(pollDownload, delay);
   }
 
   async function pollDownload() {
-    if (!downloadJob || !downloadActive(downloadJob)) return;
-    const ident = downloadJob.id;
+    await refreshDownloadQueue(true);
+  }
+
+  async function createDownloadJob({ url, directory, filename = "", connections = 64, origin = "manual", previewUrl = "" }) {
+    const data = await api("/api/download/start", "POST", {
+      url, directory, filename: filename || null, connections, origin, preview_url: previewUrl || null,
+    });
+    return data.job;
+  }
+
+  function announceNewDownload(job) {
+    rememberDownloadJob(job);
+    downloadJobId = job.id;
+    renderDownloader();
+    if (job.status === "queued") {
+      showToast("已加入下载队列", `当前并发已满，排队第 ${job.queue_position || "…"} 位；轮到后会自动开始。`);
+    } else {
+      showToast("下载已开始", `${downloadDisplayName(job)} 正在下载，可在下载队列查看进度。`);
+    }
+    scheduleDownloadPoll(140);
+  }
+
+  async function enqueueDownload(config) {
     try {
-      const data = await api(`/api/download/status?id=${encodeURIComponent(ident)}`);
-      if (!downloadJob || downloadJob.id !== ident) return;
-      renderDownload(data.job);
-      if (downloadActive(data.job)) {
-        scheduleDownloadPoll();
-      } else if (data.job.status === "completed") {
-        showToast("下载完成", `${data.job.filename} 已保存到 ${data.job.directory}`);
-        if (modDownloadIntent) {
-          modDownloadIntent = false;
-          if (String(data.job.filename || "").toLowerCase().endsWith(".vpk") && downloadInInbox(data.job)) {
-            showToast("模组 VPK 下载完成", "正在打开自动整理预览，请检查冲突结果后再应用。");
-            window.setTimeout(() => { if (!organizeDialog.open) openOrganizer(); }, 450);
-          } else {
-            showToast("下载完成，但不是 VPK 模组", "如果下载的是压缩包，请解压后把 .vpk 放进待导入目录。", "error");
-          }
-        }
-      } else if (data.job.status === "error") {
-        modDownloadIntent = false;
-        showToast("下载失败", data.job.error || "请检查下载地址后重试。", "error");
-      } else if (data.job.status === "cancelled") {
-        modDownloadIntent = false;
-      }
+      const job = await createDownloadJob(config);
+      announceNewDownload(job);
+      return job;
     } catch (error) {
-      scheduleDownloadPoll(1000);
+      showDownloadError(error.message || "无法创建下载任务。");
+      return null;
     }
   }
 
-  async function startDownload() {
-    if (downloadBusy || downloadActive(downloadJob)) return;
+  async function addDownloadFromForm(origin = "manual") {
+    if (downloadBusy) return null;
     const url = $("dlUrl").value.trim();
     const directory = $("dlDir").value.trim();
     const filename = $("dlFilename").value.trim();
@@ -970,77 +1225,138 @@
       if (!["http:", "https:"].includes(parsed.protocol)) throw new Error("protocol");
     } catch (_) {
       showDownloadError("请输入有效的 http:// 或 https:// 下载地址。");
-      return;
+      return null;
     }
     if (!directory) {
       showDownloadError("请填写保存目录。");
-      return;
+      return null;
     }
     downloadBusy = true;
-    $("dlStart").disabled = true;
-    $("dlStart").textContent = "正在连接…";
-    $("dlCancel").hidden = true;
-    $("dlOrganize").hidden = true;
-    $("dlProgress").hidden = false;
-    $("dlProgress").classList.remove("is-error", "is-done");
-    $("dlStatusTitle").textContent = "正在创建下载任务…";
-    $("dlPercent").textContent = "";
-    $("dlBar").removeAttribute("value");
-    $("dlBytes").textContent = "";
-    $("dlSpeed").textContent = "";
-    $("dlThreads").textContent = "";
-    $("dlMessage").className = "dl-message";
-    $("dlMessage").textContent = "";
-    ["dlUrl", "dlDir", "dlFilename", "dlConnections", "dlDefaultDir"].forEach((id) => { $(id).disabled = true; });
+    renderDownloader();
     try {
-      const data = await api("/api/download/start", "POST", { url, directory, filename: filename || null, connections });
-      downloadBusy = false;
-      renderDownload(data.job);
-      scheduleDownloadPoll(160);
+      const job = await createDownloadJob({ url, directory, filename, connections, origin });
+      announceNewDownload(job);
+      return job;
     } catch (error) {
-      downloadBusy = false;
       showDownloadError(error.message || "无法创建下载任务。");
+      return null;
+    } finally {
+      downloadBusy = false;
+      renderDownloader();
+      scheduleDownloadPoll(160);
     }
   }
 
-  async function cancelDownload() {
-    if (!downloadJob || !downloadActive(downloadJob) || downloadBusy) return;
-    $("dlCancel").disabled = true;
-    $("dlCancel").textContent = "取消中…";
+  async function startDownload() {
+    return addDownloadFromForm("manual");
+  }
+
+  async function cancelDownload(ident = downloadJobId) {
+    const target = ident ? downloadJobs.find((job) => job.id === ident) : null;
+    if (!target || !downloadActive(target)) return;
+    if (target.id === downloadJobId) {
+      $("dlCancel").disabled = true;
+      $("dlCancel").textContent = "取消中…";
+    }
     try {
-      const data = await api("/api/download/cancel", "POST", { id: downloadJob.id });
-      renderDownload(data.job);
-      scheduleDownloadPoll(180);
+      const data = await api("/api/download/cancel", "POST", { id: target.id });
+      rememberDownloadJob(data.job);
+      renderDownloader();
+      scheduleDownloadPoll(120);
     } catch (error) {
       showToast("取消失败", error.message, "error");
+      renderDownloader();
       scheduleDownloadPoll(500);
+    }
+  }
+
+  async function retryDownload(ident) {
+    const previous = downloadJobs.find((job) => job.id === ident);
+    if (!previous || downloadBusy) return;
+    downloadBusy = true;
+    renderDownloader();
+    try {
+      const job = await createDownloadJob({
+        url: previous.url,
+        directory: previous.directory,
+        filename: previous.requested_filename || previous.filename || "",
+        connections: previous.connections || 64,
+        origin: previous.origin || "manual",
+        previewUrl: previous.preview_url || "",
+      });
+      rememberDownloadJob(job);
+      downloadJobId = job.id;
+      renderDownloader();
+      showToast(job.status === "queued" ? "已加入下载队列" : "下载已开始",
+        job.status === "queued" ? `当前并发已满，排队第 ${job.queue_position || "…"} 位。` : `${downloadDisplayName(job)} 正在重新下载。`);
+      scheduleDownloadPoll(140);
+    } catch (error) {
+      showDownloadError(error.message || "无法再次下载。");
+    } finally {
+      downloadBusy = false;
+      renderDownloader();
+      scheduleDownloadPoll(160);
+    }
+  }
+
+  async function changeDownloadConcurrency() {
+    const select = $("dlConcurrency");
+    const requested = Number(select.value);
+    if (downloadQueueBusy || !Number.isInteger(requested)) return;
+    downloadQueueBusy = true;
+    renderDownloadQueue();
+    try {
+      const data = await api("/api/download/concurrency", "POST", { max_concurrent: requested });
+      downloadConcurrency = Number(data.max_concurrent) || requested;
+      showToast("并发设置已保存", `同时下载 ${downloadConcurrency} 个任务；等待中的任务会按顺序自动开始。`);
+      await refreshDownloadQueue(false);
+      scheduleDownloadPoll(140);
+    } catch (error) {
+      select.value = String(downloadConcurrency);
+      showToast("设置失败", error.message || "无法保存并发设置。", "error");
+    } finally {
+      downloadQueueBusy = false;
+      renderDownloader();
+      scheduleDownloadPoll(160);
+    }
+  }
+
+  async function clearFinishedDownloads() {
+    if (downloadQueueBusy) return;
+    downloadQueueBusy = true;
+    renderDownloadQueue();
+    try {
+      const data = await api("/api/download/clear", "POST", {});
+      showToast("已清除", `已清除 ${data.removed || 0} 个已结束任务。`);
+      await refreshDownloadQueue(false);
+    } catch (error) {
+      showToast("清除失败", error.message || "无法清除已完成任务。", "error");
+    } finally {
+      downloadQueueBusy = false;
+      renderDownloader();
+      scheduleDownloadPoll(160);
     }
   }
 
   function openDownloader() {
     if (shutDown) return;
-    if (!downloadJob) {
-      $("dlProgress").hidden = true;
-      $("dlStart").disabled = false;
-      $("dlStart").textContent = "开始下载";
-      $("dlCancel").hidden = true;
-      $("dlOrganize").hidden = true;
-      ["dlUrl", "dlDir", "dlFilename", "dlConnections", "dlDefaultDir"].forEach((id) => { $(id).disabled = false; });
-    }
     if (!$("dlDir").value.trim() && currentState && currentState.inbox_path) $("dlDir").value = currentState.inbox_path;
     switchView("downloader");
-    if (downloadJob) renderDownload(downloadJob);
-    if (!downloadActive(downloadJob)) window.setTimeout(() => $("dlUrl").focus(), 30);
+    renderDownloader();
+    refreshDownloadQueue(false);
+    if (!downloadJobs.some(downloadActive) && !downloadBusy) window.setTimeout(() => $("dlUrl").focus(), 30);
   }
 
   function closeDownloader() {
-    if (downloadActive(downloadJob)) showToast("下载在后台继续", "可以继续做其他操作；下载完成或失败时会提示。");
+    const pending = downloadJobs.filter(downloadActive).length;
+    if (pending) showToast("下载在后台继续", `还有 ${pending} 个任务正在下载或排队；可以继续做其他操作，在左侧“下载器”查看进度。`);
     switchView("schemes");
   }
 
   function crashGrade(report) {
     const quality = report.evidence.quality;
     if (quality === "strong") return { cls: "strong", tag: "强线索", sub: "报错直接点名" };
+    if (quality === "path") return { cls: "strong", tag: "路径命中", sub: "报错材质属于该模组" };
     if (quality === "heuristic") return { cls: "heuristic", tag: "仅嫌疑", sub: "需停用复测" };
     if (quality === "insufficient") return { cls: "weak", tag: "证据不足", sub: "不自动点名" };
     return { cls: "none", tag: "无有效报错", sub: "不猜模组" };
@@ -1099,10 +1415,16 @@
       const linkClass = latest.config_link === "current_config" ? "ok" : "warn";
       const third = latest.third_party.length
         ? `<div class="crash-third"><span>转储加载的第三方组件</span>${latest.third_party.map((x) => `<span class="crash-chip third">${esc(x)}</span>`).join("")}</div>` : "";
+      const source = latest.source === "steam" ? "Steam 崩溃转储" : (latest.source === "game" ? "游戏目录转储" : "");
+      const exception = latest.exception_code
+        ? `<p class="crash-dump-meta">异常代码 ${esc(latest.exception_code)}${latest.exception_module ? ` · 模块 ${esc(latest.exception_module)}` : (latest.exception_address ? ` · 地址 ${esc(latest.exception_address)}` : "")}</p>` : "";
+      const oom = latest.oom_allocation
+        ? `<p class="crash-dump-meta">进程内存分配失败：attempted allocation size ${esc(latest.oom_allocation)} 字节${latest.heapsize_kb ? ` · 启动项含 -heapsize ${esc(latest.heapsize_kb)}` : ""}</p>` : "";
       $("crashDump").innerHTML = `
         <div class="crash-dump-card">
           <div class="crash-dump-head"><div><small>最新崩溃转储</small><strong>${esc(latest.time)}</strong></div><span class="crash-chip">${esc(latest.kind === "assert" ? "引擎断言 Assert" : latest.kind === "crash" ? "崩溃 Crash" : latest.kind)}</span></div>
-          <div class="crash-dump-meta">${esc(formatData(latest.size))} · ${latest.readable ? `可读取模块列表 ${esc(latest.modules_count)} 个` : "结构无法解析"} · 共 ${esc(d.count)} 个非空转储${d.failed_count ? `，另有 ${esc(d.failed_count)} 个失败/空文件已忽略` : ""}</div>
+          <div class="crash-dump-meta">${esc(formatData(latest.size))} · ${esc(source)} · ${latest.readable ? `可读取模块列表 ${esc(latest.modules_count)} 个` : "结构无法解析"} · 共 ${esc(d.count)} 个非空转储${d.failed_count ? `，另有 ${esc(d.failed_count)} 个失败/空文件已忽略` : ""}</div>
+          ${exception}${oom}
           <p class="crash-link ${linkClass}">${esc(latest.config_link_text)}</p>
           <p class="crash-dump-note">${esc(latest.note)}</p>
           ${third}
@@ -1118,16 +1440,18 @@
     if (ev.suspects.length) {
       suspectsHtml = `<div class="crash-suspect-list">${ev.suspects.map((s) => {
         const direct = s.confidence === "strong";
+        const material = s.confidence === "material";
+        const strongLook = direct || material;
         const score = Math.max(0, Math.min(100, Number(s.score) || 0));
-        return `<article class="crash-suspect ${direct ? "is-strong" : "is-heuristic"}">
-          <div class="crash-suspect-top"><span class="crash-chip ${direct ? "strong" : ""}">${direct ? "直接点名" : "资源类型嫌疑"}</span><span class="crash-chip scheme">${esc(s.scheme || "")}方案</span><span class="crash-suspect-id">${esc(s.id)}</span></div>
+        return `<article class="crash-suspect ${strongLook ? "is-strong" : "is-heuristic"}">
+          <div class="crash-suspect-top"><span class="crash-chip ${strongLook ? "strong" : ""}">${direct ? "直接点名" : material ? "材质路径命中" : "资源类型嫌疑"}</span><span class="crash-chip scheme">${esc(s.scheme || "")}方案</span><span class="crash-suspect-id">${esc(s.id)}</span></div>
           <h5>${esc(s.title || s.vpk_filename)}</h5>
           <code>${esc(s.vpk_filename)}</code>
           <div class="crash-reasons">${s.reasons.map((r) => `<span>${esc(r)}</span>`).join("")}</div>
-          ${direct ? "" : `<div class="crash-relevance"><span>同类资源关联度，不是故障概率</span><progress max="100" value="${score}"></progress></div>`}
+          ${strongLook ? "" : `<div class="crash-relevance"><span>同类资源关联度，不是故障概率</span><progress max="100" value="${score}"></progress></div>`}
         </article>`;
       }).join("")}</div>
-      <p class="crash-suspect-note">${ev.quality === "strong" ? "报错文本包含了模组的编号、文件名或完整标题。请核对原始报错后，按下方方案停用复测。" : "这些模组只是包含与报错类型相符的资源，并没有被日志直接点名。排序不代表概率，尤其不要根据“关联度”单独认定某个模组有问题。"}</p>`;
+      <p class="crash-suspect-note">${ev.quality === "strong" ? "报错文本包含了模组的编号、文件名或完整标题。请核对原始报错后，按下方方案停用复测。" : (ev.quality === "path" ? "这些活跃模组提供了日志报错路径对应的 VMT 文件，属于精确路径命中，但仍不是崩溃根因的最终证明。请优先停用这些模组复测；若同时存在显存或内存错误，也要按警告处理非模组因素。" : "这些模组只是包含与报错类型相符的资源，并没有被日志直接点名。排序不代表概率，尤其不要根据“关联度”单独认定某个模组有问题。")}</p>`;
     } else {
       suspectsHtml = `<div class="crash-no-suspect"><strong>没有点名任何模组</strong><span>${ev.quality === "heuristic" ? "报错类型有线索，但活跃模组中没有足够的同类资源可列。" : "请粘贴具体报错/堆栈，或直接做下方基线测试。未把猜测包装成结论。"}</span></div>`;
     }
@@ -1222,6 +1546,10 @@
         });
       });
     });
+    $("modHeaderCount").textContent = state.total_mod_count;
+    const downloadCount = modRows.filter((mod) => mod.downloaded).length;
+    const downloadOption = [...$("modStatusFilter").options].find((option) => option.value === "downloaded");
+    if (downloadOption) downloadOption.textContent = `管理器下载的（${downloadCount}）`;
     const physicalCount = modRows.filter((m) => m.active).length;
     const effectiveCount = state.effective_vpk_count ?? modRows.filter((m) => m.active && m.game_enabled !== false).length;
     const flaggedCount = Math.max(0, physicalCount - effectiveCount);
@@ -1272,7 +1600,8 @@
       const schemeHit = scheme === "all" || mod.schemeKey === scheme;
       const isEnabled = Boolean(mod.active && mod.game_enabled);
       const isFlagged = Boolean(mod.active && !mod.game_enabled);
-      const statusHit = status === "all" || (status === "active" ? isEnabled : status === "flagged" ? isFlagged : !mod.active);
+      const statusHit = status === "all" || (status === "downloaded" ? Boolean(mod.downloaded)
+        : status === "active" ? isEnabled : status === "flagged" ? isFlagged : !mod.active);
       return hit && schemeHit && statusHit;
     });
     rows = rows.slice().sort((a, b) => {
@@ -1325,13 +1654,13 @@
       <article class="mm-item${itemClass}${conflictClass}" data-mod-id="${esc(mod.id)}" data-scheme="${esc(mod.schemeKey)}">
         <span class="mm-status-light" aria-hidden="true"></span>
         <div class="mm-thumb${mod.jpg_filename ? "" : " is-placeholder"}">
-          ${mod.jpg_filename ? `<img src="/api/mod/thumb?id=${encodeURIComponent(mod.id)}" alt="" loading="lazy">` : `<span class="mm-thumb-ph">L4D2<small>MOD</small></span>`}
+          <img src="/api/mod/thumb?id=${encodeURIComponent(mod.id)}" alt="" loading="lazy">
         </div>
         <div class="mm-item-main">
           <div class="mm-title-line"><h3>${esc(mod.title || mod.vpk_filename)}</h3><span class="mm-state ${stateClass}">${statusText}</span>
             ${meta && meta.conflict_count ? `<button type="button" class="mm-conflict-pill${isMarked ? " is-danger" : ""}" data-mm-conflict="${esc(mod.id)}" aria-expanded="false" aria-controls="mm-conflicts-${esc(mod.id)}">${conflictBadgeText}</button>` : `<span class="mm-conflict-pill is-clear">无冲突</span>`}
           </div>
-          <div class="mm-meta"><code>#${esc(mod.id)}</code><span>${esc(mod.vpk_filename)}</span></div>
+          <div class="mm-meta"><code>#${esc(mod.id)}</code><span>${esc(mod.vpk_filename)}</span>${mod.downloaded ? '<span class="mm-origin" title="通过本管理器的下载器下载并导入">管理器下载</span>' : ""}</div>
         </div>
         <div class="mm-item-side">
           <button type="button" class="mm-info" data-mod-details="${esc(mod.id)}" title="查看缩略图、简介、模组功能与冲突详情">查看详情</button>
@@ -1727,13 +2056,14 @@
     document.title = `${VIEW_TITLES[view]} · L4D2 模组管理器`;
     document.body.dataset.view = view;
     try { window.history.replaceState(null, "", window.location.pathname + (view === "schemes" ? "" : `#${view}`)); } catch (_) { /* hash is optional */ }
-    if (previous === "downloader" && view !== "downloader" && downloadActive(downloadJob)) {
-      showToast("下载在后台继续", "可以继续做其他操作；下载完成或失败时会提示。");
+    const pendingDownloads = downloadJobs.filter(downloadActive).length;
+    if (previous === "downloader" && view !== "downloader" && pendingDownloads) {
+      showToast("下载在后台继续", `还有 ${pendingDownloads} 个任务正在下载或排队，可在左侧“下载器”查看进度。`);
     }
     if (view === "downloader") {
       if (!$("dlDir").value.trim() && currentState && currentState.inbox_path) $("dlDir").value = currentState.inbox_path;
-      if (downloadJob) renderDownload(downloadJob);
-      if (!downloadActive(downloadJob) && !downloadBusy) window.setTimeout(() => $("dlUrl").focus(), 30);
+      renderDownloader();
+      if (!downloadJobs.some(downloadActive) && !downloadBusy) window.setTimeout(() => $("dlUrl").focus(), 30);
     } else if (view === "crash") {
       updateCrashCharCount();
       if (!crashReport && !crashBusy) analyzeCrash(false);
@@ -1758,18 +2088,14 @@
       $("modDlUrl").focus();
       return;
     }
-    if (downloadBusy || downloadActive(downloadJob)) {
-      showToast("已有下载任务", "请先等待当前任务完成或到下载器取消它，再开始新的模组下载。", "error");
-      return;
-    }
-    $("dlUrl").value = url;
-    $("dlFilename").value = filename;
-    $("dlDir").value = currentState.inbox_path;
-    $("dlConnections").value = "64";
-    modDownloadIntent = true;
-    openDownloader();
-    await startDownload();
-    if (!downloadActive(downloadJob)) modDownloadIntent = false;
+    const job = await enqueueDownload({
+      url,
+      directory: currentState.inbox_path,
+      filename,
+      connections: 64,
+      origin: "mod",
+    });
+    if (job) openDownloader();
   }
 
   function formatWorkshopCount(value) {
@@ -1798,6 +2124,134 @@
     return merged;
   }
 
+  function workshopBatchScope(scope) {
+    if (scope === "search") {
+      return {
+        items: workshopSearch && Array.isArray(workshopSearch.items) ? workshopSearch.items : [],
+        picks: workshopSearchPicks,
+        barId: "wsSearchBatch",
+        gridId: "wsSearchResults",
+      };
+    }
+    return {
+      items: workshopData ? workshopItems() : [],
+      picks: workshopLibraryPicks,
+        barId: "wsLibraryBatch",
+      gridId: "wsGrid",
+    };
+  }
+
+  function workshopDownloadable(item) {
+    return Boolean(item && item.downloadable && item.file_url);
+  }
+
+  function workshopPickMarkup(item, scope) {
+    const picks = scope === "search" ? workshopSearchPicks : workshopLibraryPicks;
+    const disabled = !workshopDownloadable(item);
+    return `<label class="ws-pick" title="${disabled ? "暂不可下载，取得官方文件地址后才能批量下载" : "选择用于批量加入下载队列"}"><input type="checkbox" data-ws-pick="${esc(item.id)}" data-ws-pick-scope="${scope}" ${picks.has(item.id) && !disabled ? "checked" : ""} ${disabled ? "disabled" : ""} aria-label="选择 ${esc(item.title)} 用于批量下载"><span>选择</span></label>`;
+  }
+
+  function renderWorkshopBatchBar(scope) {
+    const source = workshopBatchScope(scope);
+    const bar = $(source.barId);
+    if (!bar) return;
+    if (scope === "library" && !workshopData) {
+      bar.hidden = true;
+      return;
+    }
+    const available = source.items.filter(workshopDownloadable);
+    for (const id of [...source.picks.keys()]) {
+      if (!available.some((item) => item.id === id)) source.picks.delete(id);
+    }
+    const selected = available.filter((item) => source.picks.has(item.id));
+    bar.hidden = available.length === 0;
+    bar.querySelectorAll("[data-ws-batch-count]").forEach((node) => { node.textContent = String(selected.length); });
+    bar.querySelectorAll("[data-ws-batch-total]").forEach((node) => { node.textContent = String(available.length); });
+    const all = bar.querySelector('[data-ws-batch-action="all"]');
+    const clear = bar.querySelector('[data-ws-batch-action="clear"]');
+    const download = bar.querySelector('[data-ws-batch-action="download"]');
+    if (all) {
+      all.disabled = available.length === 0 || workshopBatchBusy;
+      all.textContent = available.length > 0 && selected.length === available.length ? "取消全选" : "全选本页";
+    }
+    if (clear) clear.disabled = selected.length === 0 || workshopBatchBusy;
+    if (download) {
+      download.disabled = selected.length === 0 || workshopBatchBusy;
+      download.textContent = workshopBatchBusy ? "正在加入队列…" : (selected.length ? `加入下载队列 (${selected.length})` : "加入下载队列");
+    }
+  }
+
+  function setAllWorkshopPicks(scope) {
+    const source = workshopBatchScope(scope);
+    const available = source.items.filter(workshopDownloadable);
+    if (available.length && available.every((item) => source.picks.has(item.id))) {
+      source.picks.clear();
+    } else {
+      source.picks.clear();
+      for (const item of available) source.picks.set(item.id, item);
+    }
+    if (scope === "search") renderWorkshopSearch();
+    else renderWorkshop();
+  }
+
+  function clearWorkshopPicks(scope) {
+    workshopBatchScope(scope).picks.clear();
+    if (scope === "search") renderWorkshopSearch();
+    else renderWorkshop();
+  }
+
+  async function queueSelectedWorkshopItems(scope) {
+    if (workshopBatchBusy || shutDown || !currentState) return;
+    const source = workshopBatchScope(scope);
+    const chosen = source.items.filter((item) => source.picks.has(item.id) && workshopDownloadable(item));
+    if (!chosen.length) return;
+    const localOwned = chosen.filter((item) => item.in_catalog || item.local_match === "id");
+    if (localOwned.length) {
+      const ok = await askConfirm({
+        title: `批量下载中有 ${localOwned.length} 个本地已有模组`,
+        text: `选中的 ${chosen.length} 个模组中有 ${localOwned.length} 个已在方案库。继续会把新文件先下载到待导入目录，不会自动覆盖或删除现有模组；整理时请你再核对。`,
+        routeHtml: `<span><b>选中 ${chosen.length} 个</b></span><span class="route-arrow">→</span><span>${localOwned.length} 个本地已有，仍要加入队列</span>`,
+        confirmText: "全部加入队列",
+      });
+      if (!ok) return;
+    }
+    workshopBatchBusy = true;
+    renderWorkshopBatchBar("search");
+    renderWorkshopBatchBar("library");
+    const failed = [];
+    const succeeded = [];
+    for (const item of chosen) {
+      try {
+        const job = await createDownloadJob({
+          url: item.file_url,
+          directory: currentState.inbox_path,
+          filename: item.filename || "",
+          connections: 64,
+          origin: "batch",
+          previewUrl: item.preview_url || "",
+        });
+        rememberDownloadJob(job);
+        downloadJobId = job.id;
+        succeeded.push(item.id);
+      } catch (error) {
+        failed.push({ title: item.title, error: error.message || "创建下载任务失败" });
+      }
+    }
+    for (const id of succeeded) source.picks.delete(id);
+    workshopBatchBusy = false;
+    renderDownloader();
+    scheduleDownloadPoll(140);
+    if (scope === "search") renderWorkshopSearch();
+    else renderWorkshop();
+    refreshDownloadQueue(false);
+    if (failed.length) {
+      const names = failed.slice(0, 2).map((item) => item.title).join("、");
+      showToast("部分加入失败", `已加入 ${succeeded.length} 个，失败 ${failed.length} 个：${names}${failed.length > 2 ? "…" : ""}`, "error");
+    } else {
+      showToast("已加入下载队列", `已加入 ${succeeded.length} 个模组；可在左侧“下载器”查看并发进度与等待队列。`);
+    }
+  }
+
   function renderWorkshop() {
     const grid = $("wsGrid");
     const button = $("wsRefreshBtn");
@@ -1806,6 +2260,7 @@
     if (!data) {
       $("wsSummary").textContent = "正在读取方案库对应的工坊条目…";
       $("wsStatus").innerHTML = "";
+      $("wsLibraryBatch").hidden = true;
       return;
     }
     const items = workshopItems();
@@ -1852,6 +2307,7 @@
           ${item.thumbnail ? `<img src="${esc(item.thumbnail)}" alt="" loading="lazy" referrerpolicy="no-referrer">` : `<span class="ws-thumb-mark">L4D2<small>STEAM WORKSHOP</small></span>`}
           ${item.downloadable ? `<span class="ws-dl-ready">官方公开文件</span>` : ""}
           ${item.in_catalog ? `<span class="ws-in-local is-owned">✓ 本地已有</span>` : `<span class="ws-in-local is-found">工坊查询结果</span>`}
+          ${workshopPickMarkup(item, "library")}
         </div>
         <div class="ws-card-body">
           <h3>${esc(item.title)}</h3>
@@ -1868,6 +2324,7 @@
         if (box) { box.classList.add("is-placeholder"); box.insertAdjacentHTML("afterbegin", `<span class="ws-thumb-mark">L4D2<small>STEAM WORKSHOP</small></span>`); }
       }, { once: true });
     });
+    renderWorkshopBatchBar("library");
     renderWorkshopSearch();
   }
 
@@ -1889,6 +2346,7 @@
         ${thumb ? `<img src="${esc(thumb)}" alt="" loading="lazy" referrerpolicy="no-referrer">` : `<span class="ws-thumb-mark">L4D2<small>STEAM WORKSHOP</small></span>`}
         ${item.downloadable ? `<span class="ws-dl-ready">官方公开文件</span>` : ""}
         ${item.in_catalog ? `<span class="ws-in-local is-owned">✓ 本地已有</span>` : `<span class="ws-in-local is-found">全站搜索结果</span>`}
+        ${workshopPickMarkup(item, "search")}
       </div>
       <div class="ws-card-body"><h3>${esc(item.title)}</h3>${ratingHtml}<div class="ws-card-meta">${meta.map((x) => `<span>${esc(x)}</span>`).join("")}${item.views ? `<span>${esc(formatWorkshopCount(item.views))} 浏览</span>` : ""}</div><p>${esc(desc)}</p></div>
       <div class="ws-card-foot"><span class="ws-card-state">${item.in_catalog ? "✓ 本地已有 · 无需重复下载" : `#${esc(item.id)} · 公开资料`}</span><span class="ws-card-open">查看详情 →</span></div>
@@ -1971,6 +2429,7 @@
     if (!keyOn) {
       status.innerHTML = `<div class="ws-notice ws-search-locked"><strong>全站搜索未配置 Key</strong><p>仍可使用下方方案库关联的工坊卡片和按链接/ID 查询。点右上角“设置 Key”填入 Steam Web API Key 后即可搜索全站。</p></div>`;
       grid.innerHTML = "";
+      $("wsSearchBatch").hidden = true;
       pager.hidden = true;
       return;
     }
@@ -1981,12 +2440,14 @@
     if (!workshopSearch) {
       status.textContent = "留空关键词看全站热门趋势，或输入关键词搜索整个 L4D2 创意工坊。";
       grid.innerHTML = "";
+      $("wsSearchBatch").hidden = true;
       pager.hidden = true;
       return;
     }
     if (workshopSearch.error) {
       status.innerHTML = `<div class="ws-notice is-error ws-search-failure"><div><strong>全站搜索没有成功</strong><p>${esc(workshopSearch.error)}</p></div><button type="button" class="btn btn-ghost btn-small" data-ws-search-retry="${esc(workshopSearch.retryPage || 1)}">重新查询</button></div>`;
       grid.innerHTML = "";
+      $("wsSearchBatch").hidden = true;
       pager.hidden = true;
       return;
     }
@@ -2001,6 +2462,7 @@
     status.innerHTML = `${staleHtml}<div class="ws-search-summary"><span><b class="ws-filter-label">${esc(filterLabel)}</b> · ${countText}${ownedHere ? ` · 本页 <b class="ws-owned-count">${esc(ownedHere)} 个本地已有</b>` : ""}</span><span>排序：${esc(data.sort_label)}${data.preset_used ? " · 子类标题/简介筛选" : ""}${data.query ? ` · 关键词“${esc(data.query)}”` : ""} · 第 ${esc(data.page)} / ${esc(data.pages)} 页</span></div>${expandedHtml}${mapNote}`;
     grid.innerHTML = data.items.map(workshopSearchCardMarkup).join("");
     bindWorkshopGridImages(grid);
+    renderWorkshopBatchBar("search");
     pager.hidden = data.pages <= 1;
     $("wsPageInfo").textContent = `第 ${data.page} / ${data.pages} 页`;
     $("wsPrev").disabled = workshopSearchBusy || data.page <= 1;
@@ -2023,6 +2485,12 @@
       }
     }
     workshopSearchBusy = true;
+    workshopSearchPicks.clear();
+    $("wsSearchResults").querySelectorAll("input[data-ws-pick]").forEach((box) => {
+      box.checked = false;
+      box.closest(".ws-card")?.classList.remove("is-picked");
+    });
+    renderWorkshopBatchBar("search");
     renderWorkshopSearch();
     try {
       workshopSearch = await api("/api/workshop/search", "POST", { query, sort, page: Number(page) || 1, page_size: 24, category: workshopSearchCategory, subcategory: workshopSearchSubcategory, time_range: $("wsSearchTimeRange").value });
@@ -2239,11 +2707,11 @@
       </div>
       <div id="wsExtras" class="ws-extras"></div>
       <div class="ws-detail-actions">
-        <button type="button" id="wsDownloadBtn" class="btn ${localOwned ? "btn-ghost" : "btn-primary"}" ${item.downloadable ? "" : "disabled"}>${item.downloadable ? (localOwned ? `仍要重新下载 ${item.filename ? esc(item.filename) : "这个模组"}` : (item.filename ? `用管理器下载 ${esc(item.filename)}` : "用管理器下载这个模组")) : "等待 Steam 资料后下载"}</button>
+        <button type="button" id="wsDownloadBtn" class="btn ${localOwned ? "btn-ghost" : "btn-primary"}" ${item.downloadable ? "" : "disabled"}>${item.downloadable ? (localOwned ? `仍要重新下载 ${item.filename ? esc(item.filename) : "这个模组"}` : (item.filename ? `加入下载队列 ${esc(item.filename)}` : "加入下载队列")) : "等待 Steam 资料后下载"}</button>
         <a class="btn btn-ghost" href="${esc(item.steam_url || `https://steamcommunity.com/sharedfiles/filedetails/?id=${encodeURIComponent(item.id)}`)}" target="_blank" rel="noopener noreferrer">在 Steam 中查看 ↗</a>
         <button type="button" id="wsDetailClose" class="btn btn-ghost">关闭</button>
       </div>
-      <p class="ws-detail-note">${item.downloadable ? (localOwned ? "本地已有仍要下载时需要再次确认。重新下载会保存到待导入目录并接自动整理预览；已有版本不会被自动删除或覆盖。" : "点击下载后会切换到“下载器”页面，使用自适应多线程保存到待导入目录；如果文件是有效 .vpk，完成时会自动打开自动整理预览。") : "尚无可用的公开 file_url。如果这是私有/已删除条目，或 Steam 接口暂时不可达，管理器不会绕过限制；可以在资料恢复后刷新，或直接打开 Steam 页面查看。"}</p>`;
+      <p class="ws-detail-note">${item.downloadable ? (localOwned ? "本地已有仍要重新下载时需要再次确认。加入队列后新文件会先保存到待导入目录，不会自动删除或覆盖已有版本。可以继续打开其他模组详情加入队列，在左侧“下载器”查看并发与排队状态。" : "点击后会加入下载队列，不会打断你继续浏览或打开其他模组详情；在左侧“下载器”可看到同时下载和排队的任务。多个模组会按并发数自动开始，全部任务结束后有效 VPK 会进入自动整理预览。") : "尚无可用的公开 file_url。如果这是私有/已删除条目，或 Steam 接口暂时不可达，管理器不会绕过限制；可以在资料恢复后刷新，或直接打开 Steam 页面查看。"}</p>`;
     const download = $("wsDownloadBtn");
     if (download) download.addEventListener("click", () => queueWorkshopDownload(item));
     $("wsDetailClose").addEventListener("click", () => workshopDialog.close());
@@ -2264,10 +2732,6 @@
       return;
     }
     if (busy || shutDown || !currentState) return;
-    if (downloadBusy || downloadActive(downloadJob)) {
-      showToast("已有下载任务", "请先等当前任务完成，或到下载器取消它。", "error");
-      return;
-    }
     const localOwned = Boolean(item.in_catalog || item.local_match === "id");
     if (localOwned) {
       if (workshopDialog.open) workshopDialog.close();
@@ -2280,14 +2744,14 @@
       if (!ok) { openWorkshopDetail(item); return; }
     }
     if (workshopDialog.open) workshopDialog.close();
-    $("dlUrl").value = item.file_url;
-    $("dlFilename").value = item.filename || "";
-    $("dlDir").value = currentState.inbox_path;
-    $("dlConnections").value = "64";
-    modDownloadIntent = true;
-    openDownloader();
-    await startDownload();
-    if (!downloadActive(downloadJob)) modDownloadIntent = false;
+    await enqueueDownload({
+      url: item.file_url,
+      directory: currentState.inbox_path,
+      filename: item.filename || "",
+      connections: 64,
+      origin: "workshop",
+      previewUrl: item.preview_url || "",
+    });
   }
 
   function openMenuView(target) {
@@ -2357,7 +2821,24 @@
     $("dlClose").addEventListener("click", closeDownloader);
     $("dlDismiss").addEventListener("click", closeDownloader);
     $("dlStart").addEventListener("click", startDownload);
-    $("dlCancel").addEventListener("click", cancelDownload);
+    $("dlCancel").addEventListener("click", () => cancelDownload());
+    $("dlQueueList").addEventListener("click", (event) => {
+      const focus = event.target.closest("[data-dl-focus]");
+      if (focus) {
+        downloadJobId = focus.dataset.dlFocus;
+        renderDownloader();
+        return;
+      }
+      const cancel = event.target.closest("[data-dl-cancel]");
+      if (cancel) {
+        cancelDownload(cancel.dataset.dlCancel);
+        return;
+      }
+      const retry = event.target.closest("[data-dl-retry]");
+      if (retry) retryDownload(retry.dataset.dlRetry);
+    });
+    $("dlConcurrency").addEventListener("change", changeDownloadConcurrency);
+    $("dlClearFinished").addEventListener("click", clearFinishedDownloads);
     $("dlDefaultDir").addEventListener("click", () => {
       if (currentState && currentState.inbox_path) $("dlDir").value = currentState.inbox_path;
     });
@@ -2369,6 +2850,21 @@
     $("rebindDialog").addEventListener("click", (event) => { if (event.target === rebindDialog) rebindDialog.close(); });
     $("rebindConfirmBtn").addEventListener("click", confirmRebind);
     $("rebindPathInput").addEventListener("keydown", (event) => { if (event.key === "Enter") { event.preventDefault(); confirmRebind(); } });
+    $("rebindPathInput").addEventListener("input", () => {
+      $("rebindError").hidden = true;
+      scheduleRebindCheck();
+    });
+    $("rebindDetectBtn").addEventListener("click", () => {
+      const prefill = Boolean(currentState && currentState.game_root_valid === false && !$("rebindPathInput").value.trim());
+      loadRebindDetection(prefill);
+    });
+    $("rebindCandidateList").addEventListener("change", () => {
+      const value = $("rebindCandidateList").value;
+      if (!value) return;
+      $("rebindPathInput").value = value;
+      $("rebindError").hidden = true;
+      scheduleRebindCheck(0);
+    });
     $("storageClose").addEventListener("click", () => storageDialog.close());
     $("storageDialog").addEventListener("click", (event) => { if (event.target === storageDialog) storageDialog.close(); });
     $("storageSaveBtn").addEventListener("click", () => saveStorageSettings(false));
@@ -2469,6 +2965,7 @@
       if (workshopData && ["loading", "refreshing"].includes(workshopData.status)) showToast("正在刷新 Steam 资料", "本地卡片先保留，官方资料返回后会自动更新。");
     });
     $("wsGrid").addEventListener("click", (event) => {
+      if (event.target.closest(".ws-pick")) return;
       const card = event.target.closest(".ws-card");
       if (!card) return;
       openWorkshopDetail(workshopItems().find((item) => item.id === card.dataset.wsId));
@@ -2503,6 +3000,7 @@
     $("wsPrev").addEventListener("click", () => { if (workshopSearch && workshopSearch.page > 1) runWorkshopSearch(workshopSearch.page - 1); });
     $("wsNext").addEventListener("click", () => { if (workshopSearch && workshopSearch.page < workshopSearch.pages) runWorkshopSearch(workshopSearch.page + 1); });
     $("wsSearchResults").addEventListener("click", (event) => {
+      if (event.target.closest(".ws-pick")) return;
       const card = event.target.closest(".ws-card");
       if (card) openWorkshopDetail((workshopSearch && workshopSearch.items || []).find((item) => item.id === card.dataset.wsId));
     });
@@ -2511,6 +3009,29 @@
         event.preventDefault();
         openWorkshopDetail((workshopSearch && workshopSearch.items || []).find((item) => item.id === event.target.dataset.wsId));
       }
+    });
+    for (const [gridId, scope] of [["wsGrid", "library"], ["wsSearchResults", "search"]]) {
+      $(gridId).addEventListener("change", (event) => {
+        const box = event.target.closest("input[data-ws-pick]");
+        if (!box) return;
+        const source = workshopBatchScope(scope);
+        const item = source.items.find((entry) => entry.id === box.dataset.wsPick);
+        if (!workshopDownloadable(item)) return;
+        if (box.checked) source.picks.set(item.id, item);
+        else source.picks.delete(item.id);
+        box.closest(".ws-card")?.classList.toggle("is-picked", box.checked);
+        renderWorkshopBatchBar(scope);
+      });
+    }
+    document.querySelectorAll(".ws-batch").forEach((bar) => {
+      bar.addEventListener("click", (event) => {
+        const button = event.target.closest("[data-ws-batch-action]");
+        if (!button || button.disabled) return;
+        const scope = bar.dataset.wsBatchScope;
+        if (button.dataset.wsBatchAction === "all") setAllWorkshopPicks(scope);
+        else if (button.dataset.wsBatchAction === "clear") clearWorkshopPicks(scope);
+        else if (button.dataset.wsBatchAction === "download") queueSelectedWorkshopItems(scope);
+      });
     });
     $("wsKeyToggle").addEventListener("click", () => {
       $("wsKeyPanel").hidden = !$("wsKeyPanel").hidden;
@@ -2602,6 +3123,7 @@
     (initialHash !== "schemes" && Boolean(VIEW_IDS[initialHash]));
   if (!hasDeepLink) switchView("schemes");
   refresh(false);
+  refreshDownloadQueue(false);
   loadConflicts();
   if (initialQuery.get("organizer") === "1") {
     window.setTimeout(openOrganizer, 350);

@@ -8,6 +8,7 @@
   <title>L4D2 模组管理器</title>
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/styles.css">
+  <link rel="stylesheet" href="/game-path.css">
 </head>
 <body>
   <div class="ambient ambient-one" aria-hidden="true"></div>
@@ -60,6 +61,7 @@
         </button>
         <button type="button" class="side-link" data-nav="downloader">
           <span class="side-icon"><svg viewBox="0 0 24 24" width="19" height="19" aria-hidden="true"><path d="M12 3v12m0 0 4.5-4.5M12 15l-4.5-4.5M4 17v3h16v-3" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+          <span id="downloadQueueBadge" class="side-badge" hidden>0</span>
           <span><strong>下载器</strong><small>直链多线程下载任意文件</small></span>
         </button>
         <button type="button" class="side-link" data-nav="downloadmods">
@@ -190,7 +192,7 @@
           <h1>模组管理</h1>
           <p class="view-lede">自己开关任意模组：每次只移动该模组并同步游戏启用标记；有冲突时先列出冲突项，由你决定取消或关闭冲突项后启用。</p>
         </div>
-        <div class="view-head-mark" aria-hidden="true">73<span>MODS</span></div>
+        <div class="view-head-mark" aria-hidden="true"><b id="modHeaderCount">0</b><span>MODS</span></div>
       </header>
       <div id="modStats" class="mod-stats"></div>
       <div class="mm-toolbar">
@@ -199,7 +201,7 @@
           <input id="modSearch" type="search" placeholder="搜索模组标题、工坊 ID、VPK 文件名…" autocomplete="off" aria-label="搜索全部模组">
         </label>
         <label class="mm-select"><span>方案</span><select id="modSchemeFilter" aria-label="按所属方案筛选"><option value="all">全部方案</option></select></label>
-        <label class="mm-select"><span>状态</span><select id="modStatusFilter" aria-label="按启用状态筛选"><option value="all">全部状态</option><option value="active">游戏已启用</option><option value="flagged">已放入但游戏禁用</option><option value="inactive">仅方案库待命</option></select></label>
+        <label class="mm-select"><span>筛选</span><select id="modStatusFilter" aria-label="按启用状态或下载来源筛选"><option value="all">全部模组</option><option value="active">游戏已启用</option><option value="flagged">已放入但游戏禁用</option><option value="inactive">仅方案库待命</option><option value="downloaded">管理器下载的</option></select></label>
         <label class="mm-select"><span>排序</span><select id="modSort" aria-label="模组排序"><option value="scheme">按方案顺序</option><option value="title">按标题</option><option value="id">按工坊 ID</option></select></label>
       </div>
       <div class="mm-bar"><span id="modResultCount">正在读取模组库…</span><span class="mm-bar-note">开关会移动 VPK 与缩略图并同步 addonlist；模组内容只读</span></div>
@@ -233,7 +235,7 @@
             <div>
               <p class="eyebrow">SEARCH ALL OF STEAM WORKSHOP · L4D2</p>
               <h3>全站搜索</h3>
-              <p>使用 Steam 官方 QueryFiles 接口搜索整个 L4D2 创意工坊：留空关键词看热门趋势，也可以输入关键词找全站模组。点击结果同样可查看详情并用管理器下载。</p>
+              <p>使用 Steam 官方 QueryFiles 接口搜索整个 L4D2 创意工坊：留空关键词看热门趋势，也可以输入关键词找全站模组。点击结果可查看详情并加入下载队列；勾选卡片上的复选框可以批量加入队列。</p>
             </div>
             <div class="ws-key-tools">
               <span id="wsKeyState" class="ws-key-state">正在读取搜索设置…</span>
@@ -260,6 +262,10 @@
           </form>
           <div id="wsCategories" class="ws-categories" aria-label="工坊分类筛选"></div>
           <div id="wsSearchStatus" class="ws-search-status"></div>
+          <div id="wsSearchBatch" class="ws-batch" data-ws-batch-scope="search" role="group" aria-label="批量下载搜索结果" hidden>
+            <div class="ws-batch-copy"><strong>批量下载</strong><span>已选 <b data-ws-batch-count>0</b> 个 · 本页可下载 <span data-ws-batch-total>0</span> 个</span></div>
+            <div class="ws-batch-actions"><button type="button" class="text-btn" data-ws-batch-action="all">全选本页</button><button type="button" class="text-btn" data-ws-batch-action="clear">清空</button><button type="button" class="btn btn-primary btn-small" data-ws-batch-action="download" disabled>加入下载队列</button></div>
+          </div>
           <div id="wsSearchResults" class="ws-grid ws-search-results" aria-live="polite"></div>
           <div id="wsPager" class="ws-pager" hidden><button type="button" id="wsPrev" class="btn btn-ghost btn-small">← 上一页</button><span id="wsPageInfo"></span><button type="button" id="wsNext" class="btn btn-ghost btn-small">下一页 →</button></div>
         </div>
@@ -274,6 +280,10 @@
         </form>
         <div id="wsLookupMessage" class="ws-lookup-message" role="status" hidden></div>
         <div id="wsStatus" class="ws-status"></div>
+        <div id="wsLibraryBatch" class="ws-batch" data-ws-batch-scope="library" role="group" aria-label="批量下载方案库关联模组" hidden>
+          <div class="ws-batch-copy"><strong>批量下载</strong><span>已选 <b data-ws-batch-count>0</b> 个 · 本页可下载 <span data-ws-batch-total>0</span> 个</span></div>
+          <div class="ws-batch-actions"><button type="button" class="text-btn" data-ws-batch-action="all">全选本页</button><button type="button" class="text-btn" data-ws-batch-action="clear">清空</button><button type="button" class="btn btn-primary btn-small" data-ws-batch-action="download" disabled>加入下载队列</button></div>
+        </div>
         <div id="wsGrid" class="ws-grid" aria-live="polite"><div class="ws-loading-grid"><span></span><span></span><span></span></div></div>
       </section>
 
@@ -294,7 +304,7 @@
             <label class="dl-field" for="modDlUrl"><span>模组 VPK 下载地址</span><input id="modDlUrl" type="url" placeholder="https://example.com/your_mod.vpk" spellcheck="false" autocomplete="off"></label>
             <label class="dl-field" for="modDlFilename"><span>保存文件名 <small>可留空，从服务器或网址自动取名</small></span><input id="modDlFilename" type="text" placeholder="your_mod.vpk" spellcheck="false" autocomplete="off"></label>
           </div>
-          <div class="mod-dl-submit"><button type="button" id="modDlStart" class="btn btn-primary">下载到当前收件目录</button><small>使用内置64线程自适应下载器，可在“下载器”菜单查看实时进度；保存位置可在上方“设置目录 / 检索本地模组”修改。</small></div>
+          <div class="mod-dl-submit"><button type="button" id="modDlStart" class="btn btn-primary">加入下载队列</button><small>多个任务会同时下载或自动排队，每个任务最多64线程；可在“下载器”菜单查看实时进度。保存位置可在上方“设置目录 / 检索本地模组”修改。</small></div>
         </article>
         <div class="mod-dl-steps">
           <article class="mod-step-card"><span class="step-no">02</span><div><h4>自动识别 VPK</h4><p>下载完成先写入 <code>.part</code>，校验大小后才变成正式 VPK。管理器的自动整理会读取 addoninfo 标题，并计算内部文件冲突。</p></div></article>
@@ -485,7 +495,7 @@
         <div>
           <p class="eyebrow">BUILT-IN DOWNLOADER · MULTI-CONNECTION</p>
           <h3>内置下载器</h3>
-          <p>输入直链即可下载文件。服务器支持 Range 时自动多线程分段加速；不支持时自动退回单线程。默认保存到待导入目录，下载完可直接自动整理。</p>
+          <p>输入直链即可下载文件。可以连续添加多个地址，系统按“同时下载”数量并行执行，其余任务自动排队。每个文件在服务器支持 Range 时自动多线程分段加速；不支持时自动退回单线程。</p>
         </div>
       </div>
 
@@ -520,6 +530,21 @@
       </div>
       <p class="dl-hint"><b>速度</b>取决于下载源和你当前的网络；多线程只对支持分段且不限速的服务器明显。文件不会自动执行；同名文件存在时会另存为“(1)”而不覆盖。请只下载可信来源。</p>
 
+      <section class="dl-queue" aria-labelledby="dlQueueTitle">
+        <div class="dl-queue-head">
+          <div>
+            <p class="eyebrow">DOWNLOAD QUEUE</p>
+            <h4 id="dlQueueTitle">下载队列</h4>
+            <p id="dlQueueSummary" class="dl-queue-summary">暂无下载任务。输入下载地址后会自动开始；超过并发数的任务会排队。</p>
+          </div>
+          <div class="dl-queue-tools">
+            <label class="dl-concurrency" for="dlConcurrency"><span>同时下载</span><select id="dlConcurrency" aria-label="同时下载数量"><option value="1">1 个</option><option value="2" selected>2 个（推荐）</option><option value="3">3 个</option><option value="4">4 个</option></select></label>
+            <button type="button" id="dlClearFinished" class="text-btn" disabled>清除已完成</button>
+          </div>
+        </div>
+        <div id="dlQueueList" class="dl-queue-list" aria-live="polite"></div>
+      </section>
+
       <div id="dlProgress" class="dl-progress" hidden>
         <div class="dl-progress-head"><strong id="dlStatusTitle">准备下载…</strong><span id="dlPercent"></span></div>
         <progress id="dlBar" max="100" value="0"></progress>
@@ -529,9 +554,9 @@
 
       <div class="modal-actions dl-actions">
         <button type="button" id="dlDismiss" class="btn btn-ghost">返回方案管理</button>
-        <button type="button" id="dlCancel" class="btn btn-ghost" hidden>取消下载</button>
+        <button type="button" id="dlCancel" class="btn btn-ghost" hidden>取消当前任务</button>
         <button type="button" id="dlOrganize" class="btn btn-primary" hidden>去自动整理</button>
-        <button type="button" id="dlStart" class="btn btn-primary">开始下载</button>
+        <button type="button" id="dlStart" class="btn btn-primary">加入下载队列</button>
       </div>
     </div>
   </div>
@@ -568,13 +593,17 @@
       <section class="storage-section">
         <h4>当前绑定</h4>
         <p><code id="rebindCurrentPath">读取中…</code></p>
-        <p>请填写包含 <code>left4dead2</code> 文件夹的游戏根目录（例如 <code>D:\SteamLibrary\steamapps\common\Left 4 Dead 2</code>）。也可以直接粘贴游戏里的 <code>left4dead2</code> 或 <code>addons</code> 文件夹路径。</p>
+        <p>请填写同时包含 <code>left4dead2.exe</code> 和 <code>left4dead2</code> 文件夹的游戏根目录（例如 <code>D:\SteamLibrary\steamapps\common\Left 4 Dead 2</code>）。也可以直接粘贴游戏里的 <code>left4dead2</code>、<code>addons</code> 文件夹或 <code>left4dead2.exe</code> 的完整路径。</p>
       </section>
       <section class="storage-section">
         <h4>新的游戏根目录</h4>
+        <div class="rebind-detect-row"><button type="button" id="rebindDetectBtn" class="btn btn-ghost btn-small">重新自动检测</button><span id="rebindDetectedNote">正在读取自动检测结果…</span></div>
+        <select id="rebindCandidateList" class="rebind-candidate-list" hidden aria-label="自动检测到的游戏位置"></select>
         <label for="rebindPathInput">绝对路径（可在 Steam → 右键 Left 4 Dead 2 → 管理 → 浏览本地文件 获取）</label>
         <input id="rebindPathInput" type="text" spellcheck="false" autocomplete="off" placeholder="例如 D:\SteamLibrary\steamapps\common\Left 4 Dead 2">
-        <p>保存前会校验 <code>left4dead2\left4dead2.exe</code>。已启用的模组会先移回方案库；默认位于旧游戏目录下的方案库和收件目录会一起迁移，自定义位置的目录保持不动。需要先完全退出游戏。</p>
+        <div id="rebindPathCheck" class="game-check" hidden></div>
+        <details id="rebindDiagnostics" class="game-diagnostics-wrap" hidden><summary>查看自动检测详情（Steam 清单与逐项校验）</summary><div id="rebindDiagnosticsBody" class="game-diagnostics"></div></details>
+        <p>保存前会校验游戏根目录下的 <code>left4dead2.exe</code> 和 <code>left4dead2</code> 文件夹。也可以直接粘贴 <code>left4dead2</code>、<code>addons</code> 或 <code>left4dead2.exe</code> 的完整路径。已启用的模组会先移回方案库；默认位于旧游戏目录下的方案库和收件目录会一起迁移，自定义位置的目录保持不动。需要先完全退出游戏。</p>
       </section>
       <div id="rebindError" class="delete-mod-error" role="alert" hidden></div>
       <div class="modal-actions">
@@ -626,6 +655,7 @@
   </div>
 
   <noscript><div class="noscript">这个本地界面需要启用 JavaScript 才能管理模组。</div></noscript>
+  <script src="/game-path-ui.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

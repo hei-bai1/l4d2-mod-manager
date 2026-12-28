@@ -3,7 +3,7 @@
 Game detection is based on Steam's own records (``appmanifest_550.acf`` in every
 library listed by ``libraryfolders.vdf``) instead of "the first folder that looks
 like L4D2".  Every automatic candidate must contain a real
-``left4dead2\\left4dead2.exe``.  A wrong binding made during first-run setup can
+``left4dead2.exe`` in the game root.  A wrong binding made during first-run setup can
 be corrected later with :func:`rebind_catalog` without touching mod contents.
 """
 
@@ -15,6 +15,7 @@ import shutil
 from datetime import datetime
 from pathlib import Path
 
+from game_paths import GameRootInspection, clean_path_text, inspect_game_root
 from local_mods import README_TEXT
 
 
@@ -217,19 +218,17 @@ def _read_appmanifest(library: Path) -> dict | None:
 
 
 def _candidate(path: Path, source: str, manifest: Path | str | None = None) -> dict | None:
-    """Accept a game directory only when it contains left4dead2\\left4dead2.exe."""
+    """Accept a game directory only when the root contains left4dead2.exe."""
     try:
-        path = Path(path).expanduser().resolve()
-    except OSError:
-        path = Path(path).expanduser()
-    game_dir = path / "left4dead2"
-    exe = game_dir / "left4dead2.exe"
-    addons = game_dir / "addons"
-    if not game_dir.is_dir() or not exe.is_file():
+        inspection = inspect_game_root(path, normalize=False)
+    except ValueError:
         return None
+    if not inspection.valid:
+        return None
+    addons = inspection.addons
     return {
         "found": True,
-        "game_root": str(path),
+        "game_root": str(inspection.root),
         "addons_root": str(addons.resolve()),
         "source": source,
         "addons_exists": addons.is_dir(),
@@ -238,12 +237,34 @@ def _candidate(path: Path, source: str, manifest: Path | str | None = None) -> d
     }
 
 
-def detect_l4d2_candidates(steam_roots: list[tuple[Path, str]] | None = None,
-                            include_fallbacks: bool = True) -> list[dict]:
-    """Find every plausible L4D2 install, preferring Steam's appmanifest data.
+def _attempt_record(inspection: GameRootInspection, status: str, *, source: str, kind: str,
+                    manifest: Path | str | None, stateflags: str, library: Path | str) -> dict:
+    """One checked location, with the facts the UI needs to explain the result."""
+    return {
+        "path": str(inspection.root),
+        "source": source,
+        "kind": kind,
+        "manifest": str(manifest) if manifest else "",
+        "stateflags": stateflags,
+        "library": str(library) if library else "",
+        "status": status,
+        "valid": inspection.valid,
+        "root_exists": inspection.root_exists,
+        "exe_exists": inspection.exe_exists,
+        "game_dir_exists": inspection.game_dir_exists,
+        "addons_exists": inspection.addons_exists,
+        "issues": [issue.as_dict() for issue in inspection.issues],
+        "warnings": [warning.as_dict() for warning in inspection.warnings],
+    }
 
-    ``steam_roots`` and ``include_fallbacks`` are injectable for tests so the
-    detector never depends on the host's registry during unit tests.
+
+def _detect_l4d2(steam_roots: list[tuple[Path, str]] | None = None,
+                 include_fallbacks: bool = True) -> tuple[list[dict], dict]:
+    """Find installs and return ``(candidates, diagnostics)``.
+
+    Every location that was considered is recorded in ``diagnostics`` with the
+    filesystem facts and whether it was accepted, rejected, or skipped as a
+    duplicate.  The public helpers keep their original return shapes.
     """
     roots = list(steam_roots) if steam_roots is not None else _steam_roots_from_registry()
     libraries: list[tuple[Path, str]] = []
@@ -256,57 +277,125 @@ def detect_l4d2_candidates(steam_roots: list[tuple[Path, str]] | None = None,
             seen_libs.add(key)
             libraries.append((library, f"{label} · {library_source}"))
 
+    diagnostics: dict = {
+        "steam_roots": [{"path": str(root), "source": label} for root, label in roots],
+        "libraries": [{"path": str(library), "source": label} for library, label in libraries],
+        "manifest_checks": [],
+        "attempts": [],
+        "include_fallbacks": bool(include_fallbacks),
+        "checked": 0,
+        "valid": 0,
+        "rejected": 0,
+        "duplicates": 0,
+        "manifests_found": 0,
+        "manifests_parsed": 0,
+    }
     found: list[dict] = []
     seen_games: set[str] = set()
 
-    def add(path: Path, source: str, manifest: Path | str | None = None, priority: int = 5) -> None:
-        item = _candidate(path, source, manifest)
-        if not item:
+    def add(path: Path, source: str, manifest: Path | str | None = None, priority: int = 5,
+            stateflags: str = "", kind: str = "candidate", library: Path | str = "") -> None:
+        try:
+            inspection = inspect_game_root(path, normalize=False)
+        except ValueError:
             return
-        key = _norm(item["game_root"])
-        if key in seen_games:
-            return
-        seen_games.add(key)
-        item["_priority"] = priority
-        found.append(item)
+        status = "rejected"
+        if inspection.valid:
+            key = _norm(inspection.root)
+            if key in seen_games:
+                status = "duplicate"
+            else:
+                seen_games.add(key)
+                addons = inspection.addons
+                found.append({
+                    "found": True,
+                    "game_root": str(inspection.root),
+                    "addons_root": str(addons.resolve()),
+                    "source": source,
+                    "addons_exists": addons.is_dir(),
+                    "has_exe": True,
+                    "manifest": str(manifest) if manifest else "",
+                    "_priority": priority,
+                })
+                status = "valid"
+        diagnostics["attempts"].append(_attempt_record(
+            inspection, status, source=source, kind=kind, manifest=manifest,
+            stateflags=stateflags, library=library,
+        ))
 
     # 1) Authoritative: appmanifest_550.acf in every listed Steam library.
     for library, label in libraries:
         manifest = _read_appmanifest(library)
+        manifest_path = Path(library) / "steamapps" / f"appmanifest_{L4D2_APP_ID}.acf"
+        manifest_exists = manifest_path.is_file()
+        check = {
+            "library": str(library),
+            "source": label,
+            "path": str(manifest_path),
+            "exists": manifest_exists,
+            "parsed": bool(manifest),
+            "installdir": manifest["installdir"] if manifest else "",
+            "stateflags": manifest["stateflags"] if manifest else "",
+        }
+        if manifest_exists and not manifest:
+            check["error"] = "清单无法解析或缺少 installdir"
+        diagnostics["manifest_checks"].append(check)
         if not manifest:
             continue
         game_path = library / "steamapps" / "common" / manifest["installdir"]
         priority = 0 if manifest["stateflags"] == "4" else 1
-        add(game_path, label + " · appmanifest_550.acf", manifest["manifest"], priority)
+        add(game_path, label + " · appmanifest_550.acf", manifest["manifest"], priority,
+            stateflags=manifest["stateflags"], kind="manifest", library=library)
     # 2) Common folder in Steam libraries (still requires left4dead2.exe).
     for library, label in libraries:
-        add(library / "steamapps" / "common" / L4D2_GAME_NAME, label + " · steamapps/common", None, 2)
+        add(library / "steamapps" / "common" / L4D2_GAME_NAME, label + " · steamapps/common",
+            None, 2, kind="common", library=library)
     # 3) Last resort: well-known locations, each validated the same way.
     if include_fallbacks:
         for variable in ("ProgramFiles(x86)", "ProgramFiles"):
             base = os.environ.get(variable)
             if base:
                 add(Path(base) / "Steam" / "steamapps" / "common" / L4D2_GAME_NAME,
-                    "Steam 默认安装位置", None, 3)
+                    "Steam 默认安装位置", None, 3, kind="fallback")
         for letter in ("C", "D", "E", "F", "G", "H"):
             for folder in ("SteamLibrary", "Steam", "Games", "游戏"):
                 add(Path(f"{letter}:/") / folder / "steamapps" / "common" / L4D2_GAME_NAME,
-                    "常见 Steam 库位置", None, 4)
+                    "常见 Steam 库位置", None, 4, kind="fallback")
 
+    attempts = diagnostics["attempts"]
+    diagnostics["checked"] = len(attempts)
+    diagnostics["valid"] = sum(1 for attempt in attempts if attempt["status"] == "valid")
+    diagnostics["rejected"] = sum(1 for attempt in attempts if attempt["status"] == "rejected")
+    diagnostics["duplicates"] = sum(1 for attempt in attempts if attempt["status"] == "duplicate")
+    diagnostics["manifests_found"] = sum(1 for check in diagnostics["manifest_checks"] if check["exists"])
+    diagnostics["manifests_parsed"] = sum(1 for check in diagnostics["manifest_checks"] if check["parsed"])
     found.sort(key=lambda item: (item.get("_priority", 9), item["source"].lower(), item["game_root"].lower()))
     for item in found:
         item.pop("_priority", None)
-    return found
+    return found, diagnostics
+
+
+def detect_l4d2_candidates(steam_roots: list[tuple[Path, str]] | None = None,
+                            include_fallbacks: bool = True) -> list[dict]:
+    """Find every plausible L4D2 install, preferring Steam's appmanifest data.
+
+    ``steam_roots`` and ``include_fallbacks`` are injectable for tests so the
+    detector never depends on the host's registry during unit tests.
+    """
+    candidates, _diagnostics = _detect_l4d2(steam_roots, include_fallbacks)
+    return candidates
 
 
 def detect_l4d2() -> dict:
     """First discovered installation plus every candidate for explicit selection."""
-    candidates = detect_l4d2_candidates()
+    candidates, diagnostics = _detect_l4d2()
     if not candidates:
         return {"found": False, "game_root": "", "addons_root": "", "source": "",
-                "addons_exists": False, "has_exe": False, "candidates": []}
+                "addons_exists": False, "has_exe": False, "candidates": [],
+                "diagnostics": diagnostics}
     primary = dict(candidates[0])
     primary["candidates"] = candidates
+    primary["diagnostics"] = diagnostics
     return primary
 
 
@@ -322,18 +411,25 @@ def _absolute(raw: str, label: str) -> Path:
 
 
 def _resolve_game_root(raw: str, label: str = "L4D2 游戏根目录") -> Path:
-    """Normalize a user-supplied game root and require a real left4dead2.exe."""
-    root = _absolute(raw, label)
-    if root.name.lower() == "left4dead2":
-        root = root.parent
-    elif root.name.lower() == "addons" and root.parent.name.lower() == "left4dead2":
-        root = root.parent.parent
-    game_dir = root / "left4dead2"
-    if not game_dir.is_dir():
-        raise SetupError("没有在所选目录找到 left4dead2 文件夹。请填写包含 left4dead2 的游戏根目录，例如 …\\steamapps\\common\\Left 4 Dead 2。", "GAME_NOT_FOUND")
-    if not (game_dir / "left4dead2.exe").is_file():
-        raise SetupError("所选目录里没有 left4dead2\\left4dead2.exe，看起来不是完整安装的 L4D2。请重新选择你实际启动游戏使用的根目录（包含 left4dead2 文件夹的那一层）。", "GAME_NOT_FOUND")
-    return root
+    """Normalize a user-supplied game root using the shared L4D2 layout rules."""
+    text = clean_path_text(raw)
+    if not text:
+        raise SetupError(f"请填写{label}。", "BAD_PATH")
+    try:
+        inspection = inspect_game_root(text)
+    except ValueError as exc:
+        raise SetupError(f"请填写{label}。", "BAD_PATH") from exc
+    if not inspection.is_absolute:
+        raise SetupError(f"{label}必须是绝对路径：{text}", "BAD_PATH")
+    if inspection.valid:
+        return inspection.root
+    messages = {
+        "ROOT_MISSING": f"所选目录不存在：{inspection.root}。请确认路径没有写错，或从 Steam 的“浏览本地文件”重新复制。",
+        "GAME_DIR_MISSING": "所选目录里没有 left4dead2 文件夹，看起来不是完整安装的 L4D2。请选择同时包含 left4dead2.exe 和 left4dead2 文件夹的游戏根目录（例如 …\\steamapps\\common\\Left 4 Dead 2）。",
+        "EXE_MISSING": "所选目录里没有 left4dead2.exe，看起来不是完整安装的 L4D2。如果你确认这里就是游戏目录，可在 Steam → 右键 Left 4 Dead 2 → 属性 → 已安装文件 → 验证游戏文件的完整性；也可以重新选择你实际启动游戏的根目录（同时包含 left4dead2.exe 和 left4dead2 文件夹的那一层）。",
+    }
+    detail = " ".join(messages.get(issue.code, issue.message) for issue in inspection.issues)
+    raise SetupError(detail or "所选目录不是完整的 L4D2 安装。", "GAME_NOT_FOUND")
 
 
 def _overlap(a: Path, b: Path) -> bool:

@@ -40,6 +40,20 @@ def _read_json(path: Path, default: Any) -> Any:
 
 RULES: list[dict] = [
     {
+        "id": "gpu_out_of_memory",
+        "label": "显卡纹理/显存资源耗尽",
+        "pattern": r"CreateD3DTexture\s*[:：]?\s*E_OUTOFMEMORY|D3DERR_OUTOFMEMORY|out of video memory",
+        "explanation": "日志显示 Direct3D 创建纹理失败（E_OUTOFMEMORY）或显存耗尽。高分辨率角色/武器/地图材质、粒子和抗锯齿都会增加显存压力；这不是某一套模组冲突的专属错误。建议先减少纹理/模型密集模组、降低纹理与 Shader 画质和抗锯齿，再检查显卡驱动或关闭叠加层复测。",
+        "categories": ["graphics"],
+    },
+    {
+        "id": "process_out_of_memory",
+        "label": "进程内存/地址空间耗尽",
+        "pattern": r"OUT OF MEMORY!\s*attempted allocation size|attempted allocation size\s*:\s*\d+|std::bad_alloc|bad_alloc|E_OUTOFMEMORY",
+        "explanation": "这是内存分配失败（日志常见 OUT OF MEMORY / attempted allocation size）。L4D2 是 32 位进程，大型战役和高分辨率材质模组会同时占住地址空间；不要把 -heapsize 设得过高。先减少大型模组、关闭其他占内存程序并复测，若仍发生在无模组基线上再查系统内存、页文件或驱动。",
+        "categories": ["graphics", "model_material"],
+    },
+    {
         "id": "entity_overflow",
         "label": "实体、粒子或资源上限溢出",
         "pattern": r"ED_Alloc|no free edicts|CUtlLinkedList overflow|too many entities|max[_ ]?edicts|entity limit|Too many particle|particle system.*overflow|CUtlVector.*overflow|string table overflow",
@@ -77,7 +91,7 @@ RULES: list[dict] = [
     {
         "id": "graphics_failure",
         "label": "图形设备或着色器异常",
-        "pattern": r"Direct3D|d3d9|D3DERR|device lost|vertex buffer|index buffer|failed to create.{0,25}texture|shader.{0,25}(error|failed)|out of video memory|video driver",
+        "pattern": r"Direct3D|d3d9|D3DERR_INVALIDCALL|CreateD3DTexture|device lost|vertex buffer|index buffer|failed to create.{0,25}texture|shader.{0,25}(error|failed)|out of video memory|video driver",
         "explanation": "线索指向显卡/渲染。材质、粒子、模型模组可能增加显存或着色器负担，但驱动、叠加层同样常见；资源类型匹配只能当作低置信度嫌疑。",
         "categories": ["graphics"],
     },
@@ -94,6 +108,20 @@ RULES: list[dict] = [
         "pattern": r"0xc0000409|0xc00000fd|0xc0000374|STATUS_STACK_BUFFER_OVERRUN|stack overflow|heap corruption",
         "explanation": "这是 Windows 报告的其他致命异常代码，可能来自游戏引擎、驱动或注入组件。它本身不会告诉我们具体模组，仍需结合转储里的第三方模块和可逆复测。",
         "categories": [],
+    },
+    {
+        "id": "addoninfo_corruption",
+        "label": "模组 addoninfo.txt 损坏或解析失败",
+        "pattern": r"KeyValues Error:[^\r\n]*addoninfo\.txt",
+        "explanation": "模组的 addoninfo.txt 在挂载时无法解析（例如括号不匹配、截断或编码异常）。日志若带完整 VPK 路径通常可直接对应到活跃模组；建议更新或停用该模组，并保留文件。这不是两个模组之间的资源冲突。",
+        "categories": [],
+    },
+    {
+        "id": "material_corruption",
+        "label": "材质 VMT 损坏或 Shader/Proxy 不兼容",
+        "pattern": r"KeyValues Error:|RecursiveLoadFromBuffer|LoadFromBuffer:\s*missing|got EOF instead of keyname|Error in \.VMT file|uses unknown shader|proxy \"[^\"]+\" (?:not found|unable to initialize)|Flag \"\$[^\"]+\" is multiply defined in material|Unable to load sprite material",
+        "explanation": "日志列出了无法解析的 VMT 文件、未知 shader 或缺失 proxy。这类错误可以直接按日志中的材质文件路径匹配到活跃 VPK；先停用或更新包含这些材质的模组。若同时存在 OOM/显存错误，资源耗尽仍是需要优先处理的致命问题；材质错误并不等于唯一根因。",
+        "categories": ["model_material"],
     },
     {
         "id": "generic_assert",
@@ -117,13 +145,86 @@ def classify_text(text: str) -> dict | None:
     return None
 
 
+def _clip_log_text(text: str, limit: int = 60000, head: int = 18000) -> str:
+    """Keep the startup head, the fatal tail and key error lines from the middle."""
+    if len(text) <= limit:
+        return text
+    if limit < 2000:
+        head_len = max(0, limit // 2)
+        marker = "\n...[中间省略]...\n"
+        tail_len = max(0, limit - head_len - len(marker))
+        return text[:head_len] + marker + (text[-tail_len:] if tail_len else "")
+    head_len = max(0, min(head, limit // 3))
+    tail_len = max(2000, limit // 2)
+    marker_head = "\n...[中间省略，保留关键报错行]...\n"
+    marker_tail = "\n...[关键报错摘录结束，以下为日志末尾]...\n"
+    budget = limit - head_len - tail_len - len(marker_head) - len(marker_tail)
+    start = head_len
+    if start and text[start - 1] != "\n":
+        newline = text.find("\n", start)
+        start = len(text) if newline < 0 else newline + 1
+    end = max(start, len(text) - tail_len)
+    key_pattern = re.compile(
+        r"(?i)E_OUTOFMEMORY|OUT OF MEMORY|D3DERR_|CreateD3DTexture|KeyValues Error|RecursiveLoadFromBuffer|"
+        r"missing \{|got EOF|unknown shader|proxy|Unable to load|Error in \.VMT|assert|fatal|exception|"
+        r"ED_Alloc|SCRIPT ERROR|Host_Error")
+    oom_pattern = re.compile(r"(?i)E_OUTOFMEMORY|OUT OF MEMORY|D3DERR_|CreateD3DTexture")
+    priority_lines: list[tuple[int, str]] = []
+    seen: set[str] = set()
+    for raw in text[start:end].splitlines():
+        line = raw.strip()
+        if not line or line in seen or not key_pattern.search(line):
+            continue
+        seen.add(line)
+        if len(line) > 600:
+            line = line[:600] + "…"
+        priority_lines.append((0 if oom_pattern.search(line) else 1, line))
+    # Keep OOM/graphics failures first, then material errors, both in log order.
+    priority_lines.sort(key=lambda item: item[0])
+    chosen: list[str] = []
+    used = 0
+    for _priority, line in priority_lines:
+        if used + len(line) + 1 > budget:
+            continue
+        chosen.append(line)
+        used += len(line) + 1
+    if not chosen:
+        marker = "\n...[中间省略]...\n"
+        return text[:head_len] + marker + text[-tail_len:]
+    return text[:head_len] + marker_head + "\n".join(chosen) + marker_tail + text[-tail_len:]
+
+
+def material_error_paths(text: str) -> set[str]:
+    """Extract VMT paths named by Source material/KeyValues error lines."""
+    paths: set[str] = set()
+    suffixes = ".,;:!?)]}"
+    for match in re.finditer(r"(?i)materials/[^\s\"'<>]+?\.vmt", text):
+        path = match.group(0).replace("\\", "/").lower().rstrip(suffixes)
+        if path:
+            paths.add(path)
+    for match in re.finditer(r'(?i)\bmaterial\s+"([^"]+)"', text):
+        name = match.group(1).strip().replace("\\", "/").lower().rstrip(suffixes)
+        if not name:
+            continue
+        if not name.startswith("materials/"):
+            name = "materials/" + name
+        if not name.endswith(".vmt"):
+            name += ".vmt"
+        paths.add(name)
+    return paths
+
+
 def _short_module(path: str) -> str:
     return path.replace("/", "\\").rsplit("\\", 1)[-1].lower()
 
 
 def inspect_minidump(path: Path) -> dict:
-    """Read only headers/module list. Never executes anything from the dump."""
-    result = {"readable": False, "modules_count": 0, "third_party": [], "note": ""}
+    """Read headers, modules, exception summary and OOM markers without executing the dump."""
+    result = {
+        "readable": False, "modules_count": 0, "third_party": [], "note": "",
+        "exception_code": "", "exception_address": "", "exception_module": "",
+        "oom_allocation": None, "heapsize_kb": 0,
+    }
     try:
         with path.open("rb") as file:
             with mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as data:
@@ -139,6 +240,21 @@ def inspect_minidump(path: Path) -> dict:
                     kind, size, rva = struct.unpack_from("<III", data, directory_rva + index * 12)
                     if size and rva + size <= len(data):
                         streams[kind] = (rva, size)
+                exception_address = 0
+                if 6 in streams:
+                    er, esize = streams[6]
+                    if esize >= 168:
+                        code, _flags = struct.unpack_from("<II", data, er + 8)
+                        exception_address = struct.unpack_from("<Q", data, er + 24)[0]
+                        result["exception_code"] = f"0x{code:08X}"
+                        if exception_address:
+                            result["exception_address"] = f"0x{exception_address:x}"
+                oom = re.search(rb"OUT OF MEMORY!\s*attempted allocation size:\s*(\d+)", data, re.I)
+                if oom:
+                    result["oom_allocation"] = int(oom.group(1))
+                heapsize = re.search(rb"-heapsize\s+(\d+)", data, re.I)
+                if heapsize:
+                    result["heapsize_kb"] = int(heapsize.group(1))
                 if 4 not in streams:
                     result["note"] = "没有模块列表，无法检查已加载组件。"
                     return result
@@ -148,10 +264,12 @@ def inspect_minidump(path: Path) -> dict:
                     result["note"] = "模块列表长度异常。"
                     return result
                 found: dict[str, str] = {}
+                modules: list[tuple[int, int, str]] = []
                 for index in range(number):
                     entry = rva + 4 + index * 108
                     if entry + 108 > len(data):
                         break
+                    base, image_size = struct.unpack_from("<QI", data, entry)
                     name_rva = struct.unpack_from("<I", data, entry + 20)[0]
                     if name_rva + 4 > len(data):
                         continue
@@ -161,6 +279,7 @@ def inspect_minidump(path: Path) -> dict:
                     name = bytes(data[name_rva + 4:name_rva + 4 + length]).decode("utf-16-le", "replace")
                     low = _short_module(name)
                     full_path = name.lower()
+                    modules.append((base, image_size, low))
                     label = None
                     if "gameoverlayrenderer" in low:
                         label = "Steam 游戏叠加层"
@@ -173,6 +292,11 @@ def inspect_minidump(path: Path) -> dict:
                     if label:
                         found[label] = label
                 result.update(readable=True, modules_count=number, third_party=list(found.values()))
+                if exception_address:
+                    for base, image_size, low in modules:
+                        if base <= exception_address < base + max(image_size, 1):
+                            result["exception_module"] = low
+                            break
                 if not found:
                     result["note"] = "可读取模块列表，没有识别到常见第三方叠加层/音效注入模块。"
                 else:
@@ -185,12 +309,13 @@ def inspect_minidump(path: Path) -> dict:
 
 class CrashDiagnostics:
     def __init__(self, game_root: Path | str, manager_dir: Path | str, catalog_path: Path | str, cache_path: Path | str,
-                 event_provider=None):
+                 event_provider=None, steam_dump_dirs: list[Path | str] | None = None):
         self.game_root = Path(game_root)
         self.manager_dir = Path(manager_dir)
         self.catalog_path = Path(catalog_path)
         self.cache_path = Path(cache_path)
         self.event_provider = event_provider
+        self.steam_dump_dirs = [Path(p) for p in steam_dump_dirs] if steam_dump_dirs is not None else None
         self._event_cache: tuple[float, list[dict], str] | None = None
         self.state_path = self.manager_dir / "diagnostics_state.json"
         self.lock = threading.RLock()
@@ -260,6 +385,24 @@ class CrashDiagnostics:
             pass
 
     # --------------------------------------------------------------- crash files
+    def _steam_dump_paths(self) -> list[Path]:
+        if self.steam_dump_dirs is not None:
+            return self.steam_dump_dirs
+        try:
+            from first_run import _steam_roots_from_registry
+            roots = _steam_roots_from_registry()
+        except Exception:
+            roots = []
+        paths: list[Path] = []
+        seen: set[str] = set()
+        for root, _label in roots:
+            folder = Path(root) / "dumps"
+            key = os.path.normcase(os.path.normpath(str(folder)))
+            if key not in seen:
+                seen.add(key)
+                paths.append(folder)
+        return paths
+
     def dumps(self) -> tuple[list[dict], int]:
         items = []
         failed = 0
@@ -288,12 +431,46 @@ class CrashDiagnostics:
                 continue
             items.append({"name": path.name, "kind": match.group(1).lower(), "timestamp": epoch,
                           "time": stamp.isoformat(sep=" ", timespec="seconds"), "size": stat.st_size,
-                          "mtime_ns": stat.st_mtime_ns, "_path": str(path)})
-        items.sort(key=lambda d: d["timestamp"], reverse=True)
+                          "mtime_ns": stat.st_mtime_ns, "_path": str(path), "source": "game"})
+        steam_re = re.compile(r"^crash_left4dead2\.exe_(\d{14})_(\d+)\.dmp$", re.I)
+        for folder in self._steam_dump_paths():
+            try:
+                if not folder.is_dir():
+                    continue
+                files = list(folder.glob("crash_left4dead2.exe_*.dmp"))
+            except OSError:
+                continue
+            for path in files:
+                match = steam_re.match(path.name)
+                if not match:
+                    continue
+                try:
+                    stat = path.stat()
+                except OSError:
+                    continue
+                if stat.st_size <= 0:
+                    continue
+                try:
+                    stamp = datetime.strptime(match.group(1), "%Y%m%d%H%M%S")
+                    epoch = stamp.timestamp()
+                except ValueError:
+                    continue
+                items.append({"name": path.name, "kind": "crash", "timestamp": epoch,
+                              "time": stamp.isoformat(sep=" ", timespec="seconds"), "size": stat.st_size,
+                              "mtime_ns": stat.st_mtime_ns, "_path": str(path), "source": "steam"})
+        # A crash can produce both a game .mdmp and a Steam .dmp. Prefer the
+        # game dump for the same second because it carries the fuller context;
+        # a 0-byte (failed) game dump is already absent, so Steam covers it.
+        # Game dumps win on a same-second collision; Steam fills timestamps the
+        # game did not leave a dump for (for example a 0-byte "(failed)" file).
+        game_items = {item["timestamp"]: item for item in items if item.get("source") == "game"}
+        steam_items = {item["timestamp"]: item for item in items if item.get("source") == "steam"}
+        merged = {**steam_items, **game_items}
+        items = sorted(merged.values(), key=lambda d: d["timestamp"], reverse=True)
         return items, failed
 
     def _dump_context(self, item: dict) -> dict:
-        key = f"v2|{item['name']}|{item['size']}|{item['mtime_ns']}"
+        key = f"v3|{item['name']}|{item['size']}|{item['mtime_ns']}"
         with self.lock:
             cached = self.data["dumps"].get(key)
         if not cached:
@@ -320,9 +497,11 @@ class CrashDiagnostics:
             fingerprint = next((f.get("sha256") for f in mod.get("files", []) if f.get("kind") == "vpk"), None)
             info = cache.get(fingerprint, {}) if fingerprint else {}
             entries = info.get("entries", {}) if isinstance(info, dict) else {}
+            names: set[str] = set()
             m = {"particles": 0, "maps": 0, "vscripts": 0, "scripts": 0, "models": 0, "materials": 0, "sounds": 0, "entries": len(entries)}
             for name in entries:
-                low = name.lower().replace("\\", "/")
+                low = name.lower().replace("\\", "/").lstrip("/")
+                names.add(low)
                 if low.endswith(".pcf") or low.startswith("particles/"):
                     m["particles"] += 1
                 if low.startswith("maps/") and low.endswith(".bsp"):
@@ -337,6 +516,7 @@ class CrashDiagnostics:
                     m["materials"] += 1
                 if low.startswith("sound/"):
                     m["sounds"] += 1
+            m["_entry_names"] = frozenset(names)
             profiles[active["id"]] = m
         return profiles
 
@@ -390,17 +570,77 @@ class CrashDiagnostics:
                 needles.append(title)
             hit = next((n for n in needles if n and n.casefold() in lowered), None)
             if hit:
+                line = next((raw.strip() for raw in text.splitlines() if hit.casefold() in raw.casefold()), "")
                 found.append({**mod, "confidence": "strong", "score": 100,
-                              "reasons": [f"报错文本直接包含该活跃模组标识：{hit}"]})
+                              "reasons": [f"报错文本直接包含该活跃模组标识：{hit}" + (f"（{line[:180]}）" if line else "")]})
         return found
+
+    def _material_suspects(self, text: str, active_mods: list[dict],
+                           profiles: dict[str, dict]) -> tuple[list[dict], set[str]]:
+        paths = material_error_paths(text)
+        if not paths:
+            return [], paths
+        scored: list[tuple[int, dict]] = []
+        for mod in active_mods:
+            entries = profiles.get(mod["id"], {}).get("_entry_names", frozenset())
+            matched = sorted(paths & entries)
+            if not matched:
+                continue
+            shown = "、".join(matched[:6])
+            more = f" 等共 {len(matched)} 个" if len(matched) > 6 else ""
+            scored.append((len(matched), {**mod, "confidence": "material", "score": 100,
+                                          "reasons": [f"日志报错材质存在于该活跃模组的 VPK：{shown}{more}"]}))
+        scored.sort(key=lambda pair: (-pair[0], pair[1]["id"]))
+        return [item for _count, item in scored], paths
 
     def _evidence_text(self, text: str, active_mods: list[dict], profiles: dict[str, dict]) -> dict:
         exact = self._exact_suspects(text, active_mods)
-        if exact:
-            return {"quality": "strong", "category": "named_in_error", "label": "报错直接点名了模组",
-                    "summary": "报错文本包含至少一个当前活跃模组的编号、文件名或标题。这属于较强的定位线索，仍建议按右侧方案停用后复测一次。",
-                    "explanation": "请先核对被点名的是否确实是报错中的文件；同名标题可能被其他内容偶然提及。", "suspects": exact}
         rule = classify_text(text)
+        material, paths = self._material_suspects(text, active_mods, profiles)
+        if exact:
+            merged: dict[str, dict] = {item["id"]: item for item in exact}
+            for item in material:
+                if item["id"] in merged:
+                    for reason in item["reasons"]:
+                        if reason not in merged[item["id"]]["reasons"]:
+                            merged[item["id"]]["reasons"].append(reason)
+                else:
+                    merged[item["id"]] = item
+            suspects = list(merged.values())
+            parts = []
+            if rule:
+                parts.append(f"匹配到错误特征「{rule['label']}」")
+            parts.append(f"报错文本直接点名了 {len(exact)} 个活跃模组")
+            if material:
+                parts.append(f"另有 {len(material)} 个活跃模组提供日志报错的材质路径（VMT）")
+            result = {
+                "quality": "strong", "category": "named_in_error",
+                "label": rule["label"] if rule else "报错直接点名了模组",
+                "summary": "；".join(parts) + "。直接点名和路径命中都比资源数量排序更强，但仍需停用复测；同时留意 OOM、驱动或叠加层等独立线索。",
+                "explanation": ((rule["explanation"] + " ") if rule else "") +
+                               "报错文本直接提到了这些活跃模组的编号、文件名或标题，请核对原始报错行后按方案处理；同名标题可能被其他内容偶然提及，因此路径命中与复测仍很重要。",
+                "suspects": suspects,
+            }
+            if rule:
+                result.update(matched=rule["matched"], excerpt=rule["excerpt"])
+            return result
+        if material:
+            if rule:
+                lead = f"匹配到错误特征「{rule['label']}」；日志出现 {len(paths)} 个报错材质路径，其中 {len(material)} 个属于当前活跃模组。"
+                category, label = rule["id"], rule["label"]
+            else:
+                lead = f"日志出现 {len(paths)} 个报错材质路径，其中 {len(material)} 个属于当前活跃模组。"
+                category, label = "material_path", "材质报错路径命中活跃模组"
+            result = {
+                "quality": "path", "category": category, "label": label,
+                "summary": lead + "下方按日志路径精确命中列出，请优先停用这些模组后复测；路径命中只证明该 VPK 提供了报错文件，不等于已证明它是唯一根因。",
+                "explanation": ((rule["explanation"] + " ") if rule else "") +
+                               "材质路径匹配比按资源数量猜测更强，但仍需通过停用/恢复复测确认；同时要处理转储和日志中独立出现的 OOM、驱动或叠加层线索。",
+                "suspects": material,
+            }
+            if rule:
+                result.update(matched=rule["matched"], excerpt=rule["excerpt"])
+            return result
         if not rule:
             return {"quality": "none", "category": "unknown", "label": "未匹配到已知报错特征",
                     "summary": "没有可用的特征映射，因此不会自动把任何模组列为冲突。可复制完整报错/堆栈，或使用无模组基线复测。",
@@ -531,13 +771,16 @@ class CrashDiagnostics:
                 if not text:
                     continue
                 scanned += 1
-                eligible = bool(re.search(r"(?i)ED_Alloc|assert|fatal|error|exception|crash|failed|0xc000|host_error|traceback|access violation|SCRIPT ERROR", text))
+                eligible = bool(re.search(
+                    r"(?i)ED_Alloc|assert|fatal|error|exception|crash|failed|0xc000|host_error|traceback|access violation|"
+                    r"SCRIPT ERROR|KeyValues|RecursiveLoadFromBuffer|got EOF instead of keyname|unknown shader|proxy|"
+                    r"E_OUTOFMEMORY|OUT OF MEMORY|CreateD3DTexture|D3DERR|Unable to load", text))
                 kind = "wer_report" if origin == "wer" else ("error_log" if eligible else "text_log")
                 label = "WER 崩溃报告" if origin == "wer" else ("游戏文本日志（含错误线索）" if eligible else "游戏文本日志（未见报错关键词）")
                 items.append({"id": f"file:{resolved}", "source": "wer" if origin == "wer" else "local_log",
                               "name": resolved.name, "time": datetime.fromtimestamp(stat.st_mtime).isoformat(timespec="seconds"),
                               "timestamp": stat.st_mtime, "kind": kind, "label": label, "eligible": eligible,
-                              "text": text[:20000], "summary": re.sub(r"\s+", " ", text[-900:]).strip()[:280]})
+                              "text": _clip_log_text(text), "summary": re.sub(r"\s+", " ", text[-900:]).strip()[:280]})
             except OSError:
                 skipped += 1
         return items, scanned, skipped
@@ -592,8 +835,11 @@ class CrashDiagnostics:
     def diagnose(self, state: dict, text: str = "", dump_name: str | None = None, max_text: int = 60000,
                  force_scan: bool = False) -> dict:
         self.observe(state)
-        text = str(text or "")[:max_text]
-        manual_text = bool(text.strip())
+        raw_text = str(text or "")
+        manual_text = bool(raw_text.strip())
+        # Keep both ends of a large pasted/imported log; engine failures and
+        # the final material errors are usually in the tail.
+        text = _clip_log_text(raw_text, max_text) if manual_text else ""
         auto_scan = self.collect_auto_logs(force_scan)
         selected_auto = next((item for item in auto_scan["items"] if item["selected"]), None)
         auto_used = False
@@ -633,9 +879,19 @@ class CrashDiagnostics:
                     warnings.append("最新转储对应的是较早的模组配置，不是当前的启用集合。")
             if context.get("third_party"):
                 warnings.append("转储加载了第三方组件：" + "、".join(context["third_party"]) + "。它们也可能造成闪退，不能只看模组。")
+            if context.get("oom_allocation"):
+                warnings.append(f"转储记录了内存分配失败：attempted allocation size {context['oom_allocation']} 字节。这是进程内存/地址空间压力的直接线索，不能据此定位单一模组。")
+            if int(context.get("heapsize_kb") or 0) >= 4000000:
+                warnings.append(f"转储对应的启动参数包含 -heapsize {context['heapsize_kb']}；对 32 位 L4D2 这是过高的堆预留，会压缩可用地址空间，建议从 Steam 启动项移除。")
             dump_info = {**{k: selected[k] for k in ("name", "kind", "time", "size")},
+                         "source": selected.get("source", "game"),
                          "readable": context.get("readable"), "modules_count": context.get("modules_count", 0),
                          "third_party": context.get("third_party", []), "note": context.get("note", ""),
+                         "exception_code": context.get("exception_code", ""),
+                         "exception_address": context.get("exception_address", ""),
+                         "exception_module": context.get("exception_module", ""),
+                         "oom_allocation": context.get("oom_allocation"),
+                         "heapsize_kb": context.get("heapsize_kb", 0),
                          "config_link": link, "config_link_text": link_text}
             if selected["timestamp"] < time.time() - 86400:
                 warnings.append("最新转储已超过24小时，请以刚刚复现的新报错为准。")
@@ -691,6 +947,6 @@ class CrashDiagnostics:
                 "config": config, "addonlist": addon_info, "auto_scan": auto_scan,
                 "text_source": "manual" if manual_text else ("auto" if auto_used else "none"),
                 "dumps": {"count": len(items), "failed_count": failed, "latest": dump_info,
-                          "available": [{k: d[k] for k in ("name", "kind", "time", "size")} for d in items[:8]]},
+                          "available": [{k: d[k] for k in ("name", "kind", "time", "size", "source")} for d in items[:8]]},
                 "evidence": evidence, "warnings": warnings,
                 "recommendations": recommendations, "recommended_id": recommended}

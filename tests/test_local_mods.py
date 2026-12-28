@@ -72,6 +72,18 @@ class LocalModsTests(unittest.TestCase):
             self.settings.save(search_dirs=[str(self.root / "does-not-exist")])
         self.assertEqual(missing.exception.code, "SEARCH_DIR_MISSING")
 
+    def test_download_concurrency_setting_persists_and_validates(self):
+        self.assertEqual(self.settings.get()["download_concurrency"], 2)
+        saved = self.settings.set_download_concurrency(3)
+        self.assertEqual(saved["download_concurrency"], 3)
+        reloaded = StorageSettings(self.manager, self.catalog, self.manager / "storage_settings.json")
+        self.assertEqual(reloaded.get()["download_concurrency"], 3)
+        for bad in (0, 5, -1, "many", None):
+            with self.assertRaises(StorageError) as invalid:
+                self.settings.set_download_concurrency(bad)
+            self.assertEqual(invalid.exception.code, "BAD_CONCURRENCY")
+        self.assertEqual(self.settings.get()["download_concurrency"], 3)
+
     def test_scan_is_read_only_recursive_and_excludes_managed_roots(self):
         self.settings.save(search_dirs=[str(self.source), str(self.library), str(self.source / "nested")])
         finder = LocalModFinder(self.settings, self.catalog, self.manager)

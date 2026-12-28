@@ -22,6 +22,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from auto_organize import LibraryOrganizer
 from crash_diag import CrashDiagnostics
 from downloader import DownloadError, DownloadManager
+from game_paths import inspect_game_root
 from local_mods import LocalModFinder, StorageError, StorageSettings
 from mod_delete import ModDeleter
 from mod_details import ModInspector
@@ -52,6 +53,10 @@ def load_runtime() -> bool:
         CATALOG = catalog
         CORE = ModManagerCore(CATALOG, history_path=HERE / "history.jsonl")
         DOWNLOADER = DownloadManager(CATALOG.get("inbox_path") or (HERE / "downloads"))
+        try:
+            DOWNLOADER.set_max_concurrent(STORAGE.get().get("download_concurrency", 2))
+        except Exception:
+            pass
         CRASH_DIAG = CrashDiagnostics(Path(CATALOG["addons_root"]).parent.parent, HERE, CATALOG_PATH, HERE / "analysis_cache.json")
         MOD_CONTROL = ModControl(CATALOG_PATH, HERE / "analysis_cache.json")
         WORKSHOP = WorkshopClient(CATALOG_PATH, HERE / "workshop_cache.json")
@@ -80,7 +85,7 @@ def load_or_create_token() -> str:
 
 TOKEN = load_or_create_token()
 SERVER: ThreadingHTTPServer | None = None
-APP_VERSION = "2.12.1"
+APP_VERSION = "2.13.10"
 RUNTIME_READY = load_runtime()
 
 
@@ -167,6 +172,8 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 setup_static = {"/setup.js": ("setup.js", "application/javascript; charset=utf-8"),
                                 "/setup.css": ("setup.css", "text/css; charset=utf-8"),
+                                "/game-path-ui.js": ("game-path-ui.js", "application/javascript; charset=utf-8"),
+                                "/game-path.css": ("game-path.css", "text/css; charset=utf-8"),
                                 "/favicon.svg": ("favicon.svg", "image/svg+xml")}
                 if path in setup_static:
                     name, mime = setup_static[path]
@@ -182,6 +189,11 @@ class Handler(BaseHTTPRequestHandler):
                 CRASH_DIAG.observe(state)
                 self.send_json(200, {"ok": True, "state": state})
                 return
+            if path == "/api/download/jobs":
+                payload = {"ok": True}
+                payload.update(DOWNLOADER.list_jobs())
+                self.send_json(200, payload)
+                return
             if path == "/api/download/status":
                 query = parse_qs(urlsplit(self.path).query)
                 ident = (query.get("id") or [""])[0]
@@ -194,13 +206,32 @@ class Handler(BaseHTTPRequestHandler):
                 query = parse_qs(urlsplit(self.path).query)
                 ident = (query.get("id") or [""])[0]
                 try:
-                    thumb = MOD_INFO.thumbnail(CORE, ident)
+                    thumb = MOD_INFO.thumbnail(CORE, ident, fetch_remote=False)
                 except ManagerError:
                     thumb = None
-                if not thumb:
-                    self.send_json(404, {"ok": False, "error": "这个模组没有本地缩略图"})
+                if thumb:
+                    media = {".png": "image/png", ".gif": "image/gif", ".webp": "image/webp"}.get(
+                        thumb.suffix.lower(), "image/jpeg")
+                    self.send_file(thumb, media)
                     return
-                self.send_file(thumb, "image/jpeg")
+                remote = ""
+                try:
+                    remote = MOD_INFO.preview_url(CORE, ident)
+                    if remote:
+                        MOD_INFO.warm_thumbnail(CORE, ident)
+                except ManagerError:
+                    remote = ""
+                if remote:
+                    # Let the browser stream large/animated previews directly from
+                    # Steam while a background task fills the local cache.
+                    self.send_response(302)
+                    self.send_header("Location", remote)
+                    self.send_header("Content-Length", "0")
+                    self.send_header("Cache-Control", "no-store, max-age=0")
+                    self.send_header("Referrer-Policy", "no-referrer")
+                    self.end_headers()
+                    return
+                self.send_json(404, {"ok": False, "error": "这个模组没有可用的缩略图"})
                 return
             if path == "/api/workshop/library":
                 self.send_json(200, WORKSHOP.snapshot())
@@ -223,6 +254,8 @@ class Handler(BaseHTTPRequestHandler):
             static = {
                 "/styles.css": ("styles.css", "text/css; charset=utf-8"),
                 "/app.js": ("app.js", "application/javascript; charset=utf-8"),
+                "/game-path-ui.js": ("game-path-ui.js", "application/javascript; charset=utf-8"),
+                "/game-path.css": ("game-path.css", "text/css; charset=utf-8"),
                 "/favicon.svg": ("favicon.svg", "image/svg+xml"),
             }
             if path in static:
@@ -280,10 +313,20 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 self.send_json(400, {"ok": False, "error": "请求 JSON 无效。", "code": "BAD_JSON"})
                 return
-            if not RUNTIME_READY and path != "/api/setup/initialize":
+            if not RUNTIME_READY and path not in ("/api/setup/initialize", "/api/game/validate"):
                 self.send_json(409, {"ok": False, "error": "管理器还没有完成首次配置。", "code": "SETUP_REQUIRED"})
                 return
-            if path == "/api/setup/initialize":
+            if path == "/api/game/validate":
+                raw_game_root = body.get("game_root")
+                if not isinstance(raw_game_root, str) or not raw_game_root.strip():
+                    raise SetupError("请填写 L4D2 游戏根目录。", "BAD_PATH")
+                try:
+                    inspection = inspect_game_root(raw_game_root)
+                except ValueError as exc:
+                    raise SetupError("请填写 L4D2 游戏根目录。", "BAD_PATH") from exc
+                # Read-only: live path feedback must never initialize or rebind.
+                result = {"ok": True, "check": inspection.as_dict()}
+            elif path == "/api/setup/initialize":
                 if RUNTIME_READY or CATALOG_PATH.exists():
                     raise SetupError("管理器已经初始化过；不会覆盖现有目录与模组。", "ALREADY_INITIALIZED")
                 create_initial_catalog(HERE, CATALOG_PATH, str(body.get("game_root", "")),
@@ -385,8 +428,17 @@ class Handler(BaseHTTPRequestHandler):
                     directory=body.get("directory"),
                     filename=body.get("filename"),
                     connections=body.get("connections", 64),
+                    origin=body.get("origin", "manual"),
+                    preview_url=body.get("preview_url"),
                 )
                 result = {"ok": True, "job": job}
+            elif path == "/api/download/concurrency":
+                settings = STORAGE.set_download_concurrency(body.get("max_concurrent"))
+                result = {"ok": True, "max_concurrent": DOWNLOADER.set_max_concurrent(settings["download_concurrency"]),
+                          "settings": settings}
+            elif path == "/api/download/clear":
+                removed = DOWNLOADER.clear_finished()
+                result = {"ok": True, "removed": removed}
             elif path == "/api/storage/settings":
                 settings = STORAGE.save(
                     inbox_path=body.get("inbox_path") if "inbox_path" in body else None,

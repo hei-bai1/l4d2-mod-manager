@@ -23,7 +23,11 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import unquote, urlsplit, urlunsplit
 from urllib.request import Request, urlopen
 
+from image_sources import fetch_image, trusted_preview_url
+
 USER_AGENT = "L4D2ModDeck/1.2 (local file downloader)"
+DEFAULT_CONCURRENT_DOWNLOADS = 2
+MAX_CONCURRENT_DOWNLOADS = 4
 INVALID_WINDOWS = '<>:"/\\|?*'
 RESERVED_WINDOWS = {
     "CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10)),
@@ -85,22 +89,38 @@ def _iso_now() -> str:
     return datetime.now().isoformat(timespec="seconds")
 
 
+def _clamp_concurrency(value) -> int:
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        number = DEFAULT_CONCURRENT_DOWNLOADS
+    return max(1, min(MAX_CONCURRENT_DOWNLOADS, number))
+
+
 class DownloadManager:
-    def __init__(self, default_directory: Path | str, history_path: Path | str | None = None):
+    def __init__(self, default_directory: Path | str, history_path: Path | str | None = None, max_concurrent: int = DEFAULT_CONCURRENT_DOWNLOADS):
         self.default_directory = Path(default_directory)
         self.history_path = Path(history_path) if history_path is not None else Path(__file__).resolve().parent / "history.jsonl"
         self.lock = threading.RLock()
         self.jobs: dict[str, dict] = {}
         self.reserved: set[str] = set()
+        self._max_concurrent = _clamp_concurrency(max_concurrent)
+        self._pending: collections.deque[str] = collections.deque()
+        self._active: set[str] = set()
+        self._sequence = 0
 
     # ------------------------------------------------------------- public API
-    def start(self, url: str, directory: str | None = None, filename: str | None = None, connections: int = 64) -> dict:
+    def start(self, url: str, directory: str | None = None, filename: str | None = None, connections: int = 64,
+              origin: str = "manual", preview_url: str | None = None) -> dict:
         url = str(url or "").strip()
         if len(url) > 4096:
             raise DownloadError("下载地址过长。")
         parsed = urlsplit(url)
         if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
             raise DownloadError("只支持 http:// 或 https:// 开头的下载地址。")
+        preview = str(preview_url or "").strip()
+        if len(preview) > 4096 or not trusted_preview_url(preview):
+            preview = ""
         try:
             connections = int(connections)
         except (TypeError, ValueError):
@@ -127,13 +147,26 @@ class DownloadManager:
             "percent": None, "speed_bps": 0, "threads_used": 0, "supports_range": False,
             "started_at": _iso_now(), "finished_at": None, "error": None,
             "elapsed_seconds": 0, "cancellable": True,
+            "origin": str(origin or "manual").strip()[:32] or "manual",
+            "preview_url": preview or None, "preview_filename": None, "preview_path": None,
+            "preview_error": None,
             "_cancel": threading.Event(), "_part": None, "_final": None,
+            "_preview_ready": None, "_preview_bytes": None, "_preview_fetch_error": None,
             "_sample_time": None, "_sample_bytes": 0, "_started_monotonic": None,
         }
+        start_now = False
         with self.lock:
+            self._sequence += 1
+            job["_seq"] = self._sequence
             self.jobs[ident] = job
-        thread = threading.Thread(target=self._run, args=(ident,), name=f"download-{ident}", daemon=True)
-        thread.start()
+            if len(self._active) < self._max_concurrent:
+                self._active.add(ident)
+                start_now = True
+            else:
+                job.update(status="queued", phase="排队等待空闲下载位…")
+                self._pending.append(ident)
+        if start_now:
+            self._launch([ident])
         return self.snapshot(ident)
 
     def snapshot(self, ident: str) -> dict:
@@ -141,20 +174,53 @@ class DownloadManager:
             job = self.jobs.get(ident)
             if not job:
                 raise DownloadError("找不到这个下载任务。")
-            out = {k: v for k, v in job.items() if not k.startswith("_") and k not in {"requested_filename"}}
+            out = {k: v for k, v in job.items() if not k.startswith("_")}
             if job["status"] in {"downloading", "probing"} and job["_started_monotonic"]:
                 out["elapsed_seconds"] = round(time.monotonic() - job["_started_monotonic"], 2)
             elif job["finished_at"] and job.get("_finished_monotonic"):
                 out["elapsed_seconds"] = round(job["_finished_monotonic"] - (job["_started_monotonic"] or job["_finished_monotonic"]), 2)
+            if job["status"] == "queued":
+                waiting = [jid for jid in self._pending if self.jobs.get(jid, {}).get("status") == "queued"]
+                out["queue_position"] = waiting.index(ident) + 1 if ident in waiting else None
             out["cancellable"] = job["status"] in {"probing", "queued", "downloading", "cancelling"}
             return out
+
+    def list_jobs(self) -> dict:
+        with self.lock:
+            self._pending = collections.deque(jid for jid in self._pending if self.jobs.get(jid, {}).get("status") == "queued")
+            jobs = [self.snapshot(job["id"]) for job in sorted(self.jobs.values(), key=lambda item: item.get("_seq", 0))]
+            return {
+                "jobs": jobs,
+                "max_concurrent": self._max_concurrent,
+                "active_count": sum(1 for job in self.jobs.values() if job["status"] in {"probing", "downloading", "cancelling"}),
+                "queued_count": sum(1 for job in self.jobs.values() if job["status"] == "queued"),
+            }
+
+    def set_max_concurrent(self, value) -> int:
+        limit = _clamp_concurrency(value)
+        with self.lock:
+            self._max_concurrent = limit
+            starts = self._fill_slots_locked()
+        self._launch(starts)
+        return limit
+
+    def clear_finished(self) -> int:
+        with self.lock:
+            finished = [ident for ident, job in self.jobs.items() if job["status"] in {"completed", "error", "cancelled"}]
+            for ident in finished:
+                self.jobs.pop(ident, None)
+            return len(finished)
 
     def cancel(self, ident: str) -> dict:
         with self.lock:
             job = self.jobs.get(ident)
             if not job:
                 raise DownloadError("找不到这个下载任务。")
-            if job["status"] in {"probing", "queued", "downloading"}:
+            if job["status"] == "queued":
+                job.update(status="cancelled", phase="已取消", finished_at=_iso_now(), cancellable=False,
+                           _finished_monotonic=time.monotonic())
+                return self.snapshot(ident)
+            if job["status"] in {"probing", "downloading"}:
                 job["phase"] = "正在取消…"
                 job["status"] = "cancelling"
                 job["_cancel"].set()
@@ -162,10 +228,15 @@ class DownloadManager:
 
     def cancel_all(self, wait_seconds: float = 3.0) -> None:
         with self.lock:
-            active = [j for j in self.jobs.values() if j["status"] in {"probing", "queued", "downloading"}]
-            for job in active:
-                job["status"] = "cancelling"
-                job["_cancel"].set()
+            for job in self.jobs.values():
+                if job["status"] == "queued":
+                    job.update(status="cancelled", phase="已取消", finished_at=_iso_now(), cancellable=False,
+                               _finished_monotonic=time.monotonic())
+                elif job["status"] in {"probing", "downloading"}:
+                    job["status"] = "cancelling"
+                    job["phase"] = "正在取消…"
+                    job["_cancel"].set()
+            self._pending.clear()
         deadline = time.monotonic() + wait_seconds
         while time.monotonic() < deadline:
             with self.lock:
@@ -253,6 +324,7 @@ class DownloadManager:
         job = self.jobs[ident]
         cancel = job["_cancel"]
         try:
+            self._begin_preview(job)
             probe = self._probe(job)
             final_url = probe["final_url"]
             if urlsplit(final_url).scheme.lower() not in {"http", "https"}:
@@ -297,6 +369,7 @@ class DownloadManager:
             if not part.is_file() or part.stat().st_size != downloaded:
                 raise DownloadError("临时文件大小核对失败，下载未完成。")
             os.replace(part, final)
+            self._save_preview(job, final)
             finished = time.monotonic()
             elapsed = max(finished - (job["_started_monotonic"] or finished), 0.001)
             with self.lock:
@@ -316,6 +389,118 @@ class DownloadManager:
             with self.lock:
                 job.update(status="error", phase="下载失败", error=message, finished_at=_iso_now(), cancellable=False)
             self._release(job.get("_final"))
+
+    def _begin_preview(self, job: dict) -> None:
+        """Fetch the Workshop preview in parallel with the VPK download."""
+        url = job.get("preview_url")
+        if not url:
+            return
+        ready = threading.Event()
+        with self.lock:
+            job["_preview_ready"] = ready
+
+        def worker() -> None:
+            data = None
+            error = ""
+            try:
+                fetched = fetch_image(url, timeout=4)
+                if fetched is None:
+                    error = "工坊预览图暂时不可用，管理器会按需再次获取。"
+                elif fetched[0][:3] != b"\xff\xd8\xff":
+                    error = "工坊预览图不是 JPEG，未随 VPK 保存。"
+                else:
+                    data = fetched[0]
+            except Exception:
+                error = "获取工坊预览图失败，管理器会按需再次获取。"
+            with self.lock:
+                job["_preview_bytes"] = data
+                job["_preview_fetch_error"] = error
+            ready.set()
+
+        threading.Thread(target=worker, name=f"preview-{job['id']}", daemon=True).start()
+
+    def _save_preview(self, job: dict, final: Path) -> None:
+        """Save the Workshop preview next to a completed VPK when available."""
+        preview_url = job.get("preview_url")
+        if not preview_url or final.suffix.lower() != ".vpk":
+            return
+        ready = job.get("_preview_ready")
+        if ready is not None and not ready.wait(0.5):
+            with self.lock:
+                job.update(preview_error="缩略图仍在后台获取；管理器会按需补取。")
+            return
+        with self.lock:
+            data = job.get("_preview_bytes")
+            fetch_error = job.get("_preview_fetch_error") or ""
+        if not data:
+            if fetch_error:
+                with self.lock:
+                    job.update(preview_error=fetch_error)
+            return
+        target = final.with_suffix(".jpg")
+        if target.is_file():
+            try:
+                with target.open("rb") as handle:
+                    valid = handle.read(3) == b"\xff\xd8\xff"
+            except OSError:
+                valid = False
+            with self.lock:
+                if valid:
+                    job.update(preview_filename=target.name, preview_path=str(target), preview_error=None)
+                else:
+                    job.update(preview_error="同名缩略图已存在但不是 JPEG，未覆盖。")
+            return
+        part = Path(str(target) + ".part")
+        try:
+            part.write_bytes(data)
+            os.replace(part, target)
+            with self.lock:
+                job.update(preview_filename=target.name, preview_path=str(target), preview_error=None)
+        except OSError as exc:
+            with self.lock:
+                job.update(preview_error=f"保存缩略图失败：{exc}")
+        finally:
+            try:
+                if part.exists():
+                    part.unlink()
+            except OSError:
+                pass
+
+    def _launch(self, idents: list[str]) -> None:
+        for ident in idents:
+            thread = threading.Thread(target=self._worker, args=(ident,), name=f"download-{ident}", daemon=True)
+            try:
+                thread.start()
+            except Exception as exc:
+                with self.lock:
+                    self._active.discard(ident)
+                    job = self.jobs.get(ident)
+                    if job:
+                        job.update(status="error", phase="下载失败", error=f"无法启动下载线程：{exc}",
+                                   finished_at=_iso_now(), cancellable=False)
+                    starts = self._fill_slots_locked()
+                self._launch(starts)
+
+    def _worker(self, ident: str) -> None:
+        try:
+            self._run(ident)
+        finally:
+            with self.lock:
+                self._active.discard(ident)
+                starts = self._fill_slots_locked()
+            self._launch(starts)
+
+    def _fill_slots_locked(self) -> list[str]:
+        starts: list[str] = []
+        while len(self._active) < self._max_concurrent and self._pending:
+            ident = self._pending.popleft()
+            job = self.jobs.get(ident)
+            if not job or job.get("status") != "queued":
+                continue
+            job.update(status="probing", phase="正在连接服务器…")
+            self._active.add(ident)
+            starts.append(ident)
+        return starts
 
     def _cleanup(self, job: dict) -> None:
         part = job.get("_part")
