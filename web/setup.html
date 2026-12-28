@@ -13,7 +13,7 @@
     <p class="setup-lead">这个管理器是本地工具。只需要告诉它你的《求生之路2》游戏目录；不会上传文件，也不会改动游戏内容。配置完成后就可以浏览/下载模组、自动分类、管理方案和做崩溃排查。</p>
     <section class="setup-card">
       <div class="setup-step"><span>01</span><div><h2>找到你的 L4D2 游戏根目录</h2><p>应包含 <code>left4dead2</code> 文件夹，例如 <code>D:\SteamLibrary\steamapps\common\Left 4 Dead 2</code>。</p></div></div>
-      <div class="setup-field"><label for="setupGameRoot">游戏根目录（绝对路径）</label><input id="setupGameRoot" type="text" spellcheck="false" autocomplete="off" placeholder="自动检测中，或粘贴你的游戏根目录"><div class="setup-inline"><button type="button" id="setupDetectBtn" class="btn-soft">重新自动检测</button><span id="setupDetectedNote"></span></div></div>
+      <div class="setup-field"><label for="setupGameRoot">游戏根目录（绝对路径）</label><select id="setupCandidateList" hidden aria-label="自动检测到的游戏位置"></select><input id="setupGameRoot" type="text" spellcheck="false" autocomplete="off" placeholder="自动检测中，或粘贴你的游戏根目录"><div class="setup-inline"><button type="button" id="setupDetectBtn" class="btn-soft">重新自动检测</button><span id="setupDetectedNote"></span></div><small>自动检测以 Steam 的安装清单（appmanifest_550.acf）为准，并校验目录里确实有 left4dead2.exe。检测到多个安装时，请选择你实际启动游戏的那一个。</small></div>
       <details class="setup-advanced"><summary>自定义方案库 / 收件目录（可选，首次也可用默认值）</summary>
         <div class="setup-field"><label for="setupLibraryRoot">模组方案库目录</label><input id="setupLibraryRoot" type="text" spellcheck="false" autocomplete="off"><small>留空则使用游戏目录下的 <code>L4D2模组方案库</code>。以后存放分类后的模组。</small></div>
         <div class="setup-field"><label for="setupInboxPath">下载 / 新模组收件目录</label><input id="setupInboxPath" type="text" spellcheck="false" autocomplete="off"><small>留空则使用游戏目录下的 <code>L4D2新模组待导入</code>。下载、本地导入先放这里，再由自动整理分类。</small></div>

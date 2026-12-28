@@ -5,6 +5,19 @@
   let detected = null;
   let autoLibrary = "";
   let autoInbox = "";
+  function renderCandidates(list) {
+    const select = $("setupCandidateList");
+    select.innerHTML = "";
+    if (!Array.isArray(list) || list.length < 2) { select.hidden = true; return; }
+    list.forEach((item) => {
+      const option = document.createElement("option");
+      option.value = item.game_root;
+      option.textContent = `${item.game_root}  —  ${item.source || "检测结果"}`;
+      select.appendChild(option);
+    });
+    select.hidden = false;
+    select.value = $("setupGameRoot").value.trim();
+  }
   function derive(root) {
     const base = String(root || "").trim().replace(/[\\/]+$/, "");
     return { library: base ? `${base}\\L4D2模组方案库` : "", inbox: base ? `${base}\\L4D2新模组待导入` : "" };
@@ -24,13 +37,17 @@
       if (data.initialized) { window.location.replace("/"); return; }
       detected = data.detected || {};
       if (!data.can_initialize) { error(data.catalog_error || "目录已存在但未初始化，请备份后重新解压。"); $("setupInitBtn").disabled = true; }
+      const candidates = Array.isArray(detected.candidates) ? detected.candidates : [];
       if (detected.found) {
         $("setupGameRoot").value = detected.game_root;
         updateDerived(true);
-        $("setupDetectedNote").textContent = `已自动找到（${detected.source}）`;
+        $("setupDetectedNote").textContent = candidates.length > 1
+          ? `找到 ${candidates.length} 个安装位置，请确认选的是你实际启动的那一个（${detected.source}）`
+          : `已自动找到（${detected.source}）`;
       } else {
         $("setupDetectedNote").textContent = manual ? "没有自动找到，请手动粘贴游戏根目录。" : "没有自动找到，请手动填写。";
       }
+      renderCandidates(candidates);
       error("");
     } catch (err) {
       $("setupDetectedNote").textContent = "";
@@ -42,6 +59,10 @@
     await loadStatus(true);
   });
   $("setupGameRoot").addEventListener("input", () => updateDerived(false));
+  $("setupCandidateList").addEventListener("change", () => {
+    $("setupGameRoot").value = $("setupCandidateList").value;
+    updateDerived(false);
+  });
   $("setupInitBtn").addEventListener("click", async () => {
     error("");
     const body = { game_root: $("setupGameRoot").value.trim(), library_root: $("setupLibraryRoot").value.trim(), inbox_path: $("setupInboxPath").value.trim() };

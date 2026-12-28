@@ -406,6 +406,9 @@ code { font-family: "Cascadia Mono", "Consolas", monospace; }
 .path-copy strong { color: #e8e4db; font-size: 15px; font-weight: 730; }
 .path-copy strong small { color: var(--muted); font-size: 11px; font-weight: 500; }
 .path-copy code { overflow: hidden; color: #8e929d; font-size: 10.5px; text-overflow: ellipsis; white-space: nowrap; }
+.path-link-btn { align-self: flex-start; margin-top: 4px; padding: 0; border: 0; background: none; color: #ffb282; font-size: 11px; line-height: 1.5; text-align: left; text-decoration: underline; text-underline-offset: 2px; cursor: pointer; }
+.path-link-btn:hover { color: #ffd0ad; }
+.rebind-dialog { width: min(660px, calc(100vw - 30px)); }
 .open-btn { width: 35px; height: 35px; }
 
 .footer { position: relative; z-index: 2; display: flex; justify-content: space-between; align-items: center; gap: 20px; width: min(1400px, 100%); margin: 0 auto; padding: 22px clamp(20px, 5vw, 64px) 30px; color: #777b85; font-size: 11px; }

@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import hmac
 import json
+import os
 import re
 import secrets
 import sys
@@ -24,7 +25,7 @@ from downloader import DownloadError, DownloadManager
 from local_mods import LocalModFinder, StorageError, StorageSettings
 from mod_delete import ModDeleter
 from mod_details import ModInspector
-from first_run import SetupError, create_initial_catalog, detect_l4d2
+from first_run import SetupError, create_initial_catalog, detect_l4d2, rebind_catalog
 from manager_core import ManagerError, ModManagerCore
 from mod_control import ModControl
 from workshop import WorkshopClient, WorkshopError
@@ -79,7 +80,7 @@ def load_or_create_token() -> str:
 
 TOKEN = load_or_create_token()
 SERVER: ThreadingHTTPServer | None = None
-APP_VERSION = "2.11.3"
+APP_VERSION = "2.12.0"
 RUNTIME_READY = load_runtime()
 
 
@@ -292,6 +293,42 @@ class Handler(BaseHTTPRequestHandler):
                 if not load_runtime():
                     raise SetupError("初始化文件已写入，但载入失败；请重新启动管理器。", "INITIALIZE_LOAD_FAILED")
                 result = {"ok": True, "initialized": True, "message": "首次配置完成。", "state": CORE.scan()}
+            elif path == "/api/game/rebind":
+                raw_game_root = body.get("game_root")
+                if not isinstance(raw_game_root, str) or not raw_game_root.strip():
+                    raise SetupError("请填写新的 L4D2 游戏根目录。", "BAD_PATH")
+                before = CORE.scan()
+                if before["game_running"]:
+                    raise SetupError("检测到《求生之路2》正在运行，请先完全退出游戏再更改游戏目录。", "GAME_RUNNING")
+                if before["blocking"]:
+                    raise SetupError(CORE._blocking_message(before) + " 请先处理这些异常文件，再更改游戏目录。", "BLOCKED_STATE")
+                if any(job.get("status") in {"probing", "queued", "downloading", "cancelling"}
+                       for job in DOWNLOADER.jobs.values()):
+                    raise SetupError("有下载任务正在进行，请等待完成或取消后再更改游戏目录。", "DOWNLOAD_ACTIVE")
+                disabled_message = ""
+                if before["active_file_count"] > 0:
+                    disabled_message = CORE.disable_all().get("message", "")
+                old_catalog = json.loads(CATALOG_PATH.read_text(encoding="utf-8"))
+                result = rebind_catalog(CATALOG_PATH, raw_game_root)
+                # Keep "恢复原待导入目录" pointing at the migrated inbox.
+                try:
+                    old_inbox = str(old_catalog.get("inbox_path") or "")
+                    new_inbox = str(result["catalog"].get("inbox_path") or "")
+                    original_inbox = str(STORAGE.stored.get("original_inbox_path") or "")
+                    norm = lambda value: os.path.normcase(os.path.normpath(value))
+                    if (old_inbox and new_inbox and original_inbox and old_inbox != new_inbox
+                            and norm(original_inbox) == norm(old_inbox)):
+                        STORAGE.stored["original_inbox_path"] = new_inbox
+                        temp = STORAGE.settings_path.with_name(STORAGE.settings_path.name + ".tmp")
+                        temp.write_text(json.dumps(STORAGE.stored, ensure_ascii=False, indent=2), encoding="utf-8")
+                        os.replace(temp, STORAGE.settings_path)
+                except OSError:
+                    pass
+                if not load_runtime():
+                    raise SetupError("目录绑定已写入，但重新载入管理器失败；请重新启动管理器。", "REBIND_LOAD_FAILED")
+                result["state"] = CORE.scan()
+                result["changed"] = True
+                result["message"] = (disabled_message + " " if disabled_message else "") + result["message"]
             elif path == "/api/activate":
                 result = CORE.activate(str(body.get("key", "")))
             elif path == "/api/disable":

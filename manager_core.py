@@ -208,9 +208,12 @@ class ModManagerCore:
                 })
             running = bool(self.game_running_fn())
             blocking = bool(foreign_vpks or modified or duplicates or missing)
+            game_root = self.addons.parent.parent
             return {
                 "app_id": "l4d2-mod-manager",
                 "generated_at": self.catalog.get("generated_at"),
+                "game_root": str(game_root),
+                "game_root_valid": (self.addons.parent / "left4dead2.exe").is_file(),
                 "addons_root": str(self.addons),
                 "library_root": str(self.library),
                 "inbox_path": str(self.inbox),

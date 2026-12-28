@@ -12,6 +12,7 @@
   const crashView = $("view-crash");
   const workshopDialog = $("workshopDialog");
   const storageDialog = $("storageDialog");
+  const rebindDialog = $("rebindDialog");
   const deleteModDialog = $("deleteModDialog");
   const modDetailDialog = $("modDetailDialog");
 
@@ -201,6 +202,8 @@
     }
     const messages = [];
     const a = state.anomalies;
+    const invalidRoot = state.game_root_valid === false;
+    if (invalidRoot) messages.push(`当前绑定的游戏目录里找不到 left4dead2\\left4dead2.exe（绑定目录：${state.game_root}）。如果你启动的是另一份游戏，模组不会出现在游戏的“附加内容”里，请点“更改游戏目录”重新绑定。`);
     if (state.game_running) messages.push("检测到《求生之路2》正在运行。请先完全退出游戏（只退回主菜单不够），再启用、切换或停用模组。");
     if (a.foreign_vpks.length) messages.push(`addons 顶层有非本管理器管理的 VPK：${a.foreign_vpks.join("、")}。为避免冲突，切换已暂停；这些文件不会被删除。`);
     if (a.modified.length) messages.push(`这些文件的大小与清单不符：${a.modified.join("、")}。它们不会自动移动，请检查是否被替换或损坏。`);
@@ -210,11 +213,69 @@
     if (state.mode === "custom" && !state.blocking) messages.push("当前是自定义启用：你手动选择的模组不属于任何完整方案。可继续在“模组管理”调整，或点击整套方案重新归位；管理器不会删除模组。");
     if (!messages.length) { box.hidden = true; return; }
     box.hidden = false;
-    box.classList.toggle("is-danger", Boolean(a.foreign_vpks.length || a.modified.length || a.duplicates.length));
+    box.classList.toggle("is-danger", Boolean(a.foreign_vpks.length || a.modified.length || a.duplicates.length || invalidRoot));
     $("alertTitle").textContent = a.foreign_vpks.length || a.modified.length || a.duplicates.length
       ? "需要先处理这些文件"
-      : state.game_running ? "游戏正在运行" : "方案库状态提示";
+      : invalidRoot ? "绑定的游戏目录可能不对" : state.game_running ? "游戏正在运行" : "方案库状态提示";
     $("alertText").textContent = messages.join(" ");
+  }
+
+  function openRebindDialog() {
+    if (!currentState || rebindDialog.open) return;
+    $("rebindCurrentPath").textContent = currentState.game_root || "（未记录）";
+    $("rebindPathInput").value = "";
+    $("rebindError").hidden = true;
+    $("rebindError").textContent = "";
+    $("rebindConfirmBtn").disabled = false;
+    $("rebindClose").disabled = false;
+    $("rebindCancel").disabled = false;
+    $("rebindConfirmBtn").textContent = "保存并重新绑定";
+    rebindDialog.showModal();
+    window.setTimeout(() => $("rebindPathInput").focus(), 40);
+  }
+
+  function showRebindError(message) {
+    $("rebindError").textContent = message || "更改游戏目录失败。";
+    $("rebindError").hidden = false;
+  }
+
+  async function confirmRebind() {
+    if (rebindDialog.dataset.busy === "1") return;
+    const raw = $("rebindPathInput").value.trim();
+    if (!raw) {
+      showRebindError("请填写新的 L4D2 游戏根目录（包含 left4dead2 文件夹的那一层）。");
+      $("rebindPathInput").focus();
+      return;
+    }
+    if (currentState && currentState.game_running) {
+      showRebindError("检测到《求生之路2》正在运行，请先完全退出游戏再更改游戏目录。");
+      return;
+    }
+    rebindDialog.dataset.busy = "1";
+    $("rebindError").hidden = true;
+    $("rebindConfirmBtn").disabled = true;
+    $("rebindClose").disabled = true;
+    $("rebindCancel").disabled = true;
+    $("rebindConfirmBtn").textContent = "正在重新绑定…";
+    try {
+      const data = await api("/api/game/rebind", "POST", { game_root: raw });
+      if (data.state) {
+        renderState(data.state, true);
+        lastStateSignature = JSON.stringify(data.state);
+      }
+      rebindDialog.dataset.busy = "";
+      rebindDialog.close();
+      showToast("游戏目录已重新绑定", data.message || "已更新绑定，请重新启动游戏后查看“附加内容”。");
+      refresh(false);
+      loadConflicts();
+    } catch (error) {
+      rebindDialog.dataset.busy = "";
+      showRebindError(error.message || "更改游戏目录失败。");
+      $("rebindConfirmBtn").disabled = false;
+      $("rebindClose").disabled = false;
+      $("rebindCancel").disabled = false;
+      $("rebindConfirmBtn").textContent = "保存并重新绑定";
+    }
   }
 
   function renderCards(state) {
@@ -2300,6 +2361,12 @@
     });
     $("storageSettingsOpen").addEventListener("click", openStorageSettings);
     $("dlStorageSettings").addEventListener("click", openStorageSettings);
+    $("rebindGameBtn").addEventListener("click", openRebindDialog);
+    $("rebindClose").addEventListener("click", () => rebindDialog.close());
+    $("rebindCancel").addEventListener("click", () => rebindDialog.close());
+    $("rebindDialog").addEventListener("click", (event) => { if (event.target === rebindDialog) rebindDialog.close(); });
+    $("rebindConfirmBtn").addEventListener("click", confirmRebind);
+    $("rebindPathInput").addEventListener("keydown", (event) => { if (event.key === "Enter") { event.preventDefault(); confirmRebind(); } });
     $("storageClose").addEventListener("click", () => storageDialog.close());
     $("storageDialog").addEventListener("click", (event) => { if (event.target === storageDialog) storageDialog.close(); });
     $("storageSaveBtn").addEventListener("click", () => saveStorageSettings(false));
