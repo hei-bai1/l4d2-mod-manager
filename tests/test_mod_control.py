@@ -125,6 +125,35 @@ class ModControlTests(unittest.TestCase):
         self.assertTrue((self.library / "方案B_测试" / "b1.vpk").is_file())
         self.assertEqual(self.control.set_enabled(self.core, "a1", True)["changed"], False)
 
+    def test_disable_selected_only_moves_requested_error_mods(self):
+        self.core.activate("A")
+        result = self.control.disable_selected(self.core, ["a1"])
+        rows = self.rows(result["state"])
+        self.assertTrue(result["changed"])
+        self.assertEqual([item["id"] for item in result["disabled"]], ["a1"])
+        self.assertFalse(rows["a1"]["active"])
+        self.assertTrue(rows["g1"]["active"] and rows["g1"]["game_enabled"])
+        self.assertTrue(rows["a2"]["active"] and rows["a2"]["game_enabled"])
+        self.assertEqual(self.addon_flags()["a1.vpk"], "0")
+        self.assertEqual(self.addon_flags()["g1.vpk"], "1")
+        self.assertEqual(self.addon_flags()["a2.vpk"], "1")
+        again = self.control.disable_selected(self.core, ["a1"])
+        self.assertFalse(again["changed"])
+        self.assertEqual(again["disabled"], [])
+
+    def test_disable_selected_blocks_running_and_unknown_ids(self):
+        self.core.activate("A")
+        before = self.core.scan()["active_vpk_count"]
+        self.running = True
+        with self.assertRaises(ManagerError) as running:
+            self.control.disable_selected(self.core, ["a1"])
+        self.assertEqual(running.exception.code, "GAME_RUNNING")
+        self.running = False
+        with self.assertRaises(ManagerError) as unknown:
+            self.control.disable_selected(self.core, ["a1", "does-not-exist"])
+        self.assertEqual(unknown.exception.code, "UNKNOWN_MOD")
+        self.assertEqual(self.core.scan()["active_vpk_count"], before)
+
     def test_conflicting_enable_is_blocked_then_replace_is_verified(self):
         self.control.set_enabled(self.core, "a1", True)
         before = self.core.scan()

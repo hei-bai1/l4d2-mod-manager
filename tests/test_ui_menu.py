@@ -224,6 +224,106 @@ class UIMenuTests(unittest.TestCase):
         for needle in [".mm-origin {", ".view-head-mark b { font-weight: inherit; }"]:
             self.assertIn(needle, self.css)
 
+    def test_scheme_view_auto_organize_toggle_is_on_by_default_and_wired(self):
+        self.assertIn('id="autoOrganizeToggle" role="switch" checked', self.html)
+        self.assertIn("下载完成后自动整理新模组", self.html)
+        for needle in [
+            "let autoOrganizeEnabled = true;",
+            'api("/api/auto-organize", "POST", { enabled: requested })',
+            'api("/api/storage/settings")',
+            "async function changeAutoOrganizeSetting()",
+            "async function loadAutoOrganizeSetting()",
+            "function maybeAutoOrganizeAfterDownload()",
+            "async function autoOrganizeAfterDownload()",
+            "setBusy(true);",
+            'api("/api/organize/apply", "POST", {})',
+            'document.addEventListener("visibilitychange"',
+            "maybeAutoOrganizeAfterDownload();",
+        ]:
+            self.assertIn(needle, self.js)
+        for needle in [
+            ".auto-organize-setting {",
+            ".auto-organize-toggle",
+            ".auto-organize-switch",
+            ".auto-organize-state.is-busy",
+        ]:
+            self.assertIn(needle, self.css)
+        app_py = (WEB.parent / "app.py").read_text(encoding="utf-8")
+        for needle in ['path == "/api/auto-organize"', "STORAGE.set_auto_organize(enabled)"]:
+            self.assertIn(needle, app_py)
+
+    def test_launch_game_button_is_wired_with_busy_running_and_cooldown_guards(self):
+        self.assertIn('id="launchBtn"', self.html)
+        self.assertIn('<span id="launchBtnLabel">启动游戏</span>', self.html)
+        for needle in [
+            "function renderLaunchButton(state)",
+            "async function launchGame()",
+            'api("/api/game/launch", "POST", {})',
+            '$("launchBtn").addEventListener("click", launchGame)',
+            "state.game_running",
+            "state.game_root_valid === false",
+            "launchCooldownUntil = Date.now() + 12000",
+            "renderLaunchButton(currentState);",
+        ]:
+            self.assertIn(needle, self.js)
+        for needle in [".launch-btn {", ".launch-btn:hover", ".launch-btn.is-launching"]:
+            self.assertIn(needle, self.css)
+        app_py = (WEB.parent / "app.py").read_text(encoding="utf-8")
+        for needle in ['path == "/api/game/launch"', "launch_game(Path(CORE.addons).parent.parent)", "except GameLaunchError as exc"]:
+            self.assertIn(needle, app_py)
+
+    def test_crash_reversible_disable_test_names_and_shows_exact_mod_counts(self):
+        self.assertIn("<h4>可逆关闭测试</h4>", self.html)
+        self.assertNotIn("一键优化 · 可逆的关闭测试", self.html)
+        self.assertIn("按钮会直接显示将停用的模组数量", self.html)
+        for needle in [
+            "const removeCount = Array.isArray(plan.removes) ? plan.removes.length : 0;",
+            "全部停用当前 ${removeCount} 个模组 →",
+            "只保留通用底座 · 关闭主题 ${removeCount} 个模组 →",
+            '<span class="crash-plan-cta">${esc(cta)}</span>',
+        ]:
+            self.assertIn(needle, self.js)
+
+    def test_crash_targeted_error_mod_disable_is_wired_to_safe_backend(self):
+        for needle in [
+            'plan.action === "disable_selected"',
+            "仅关闭这 ${removeCount} 个报错模组 →",
+            "仅指定报错模组",
+            "仅关闭 ${targetIds.length} 个报错模组",
+            '"/api/diagnostics/disable-targets"',
+            "plan.target_label",
+        ]:
+            self.assertIn(needle, self.js)
+        app_py = (WEB.parent / "app.py").read_text(encoding="utf-8")
+        for needle in ['path == "/api/diagnostics/disable-targets"', "MOD_CONTROL.disable_selected(CORE"]:
+            self.assertIn(needle, app_py)
+        crash_py = (WEB.parent / "crash_diag.py").read_text(encoding="utf-8")
+        for needle in ['"id": "disable_suspects"', '"action": "disable_selected"', 's.get("confidence") in {"strong", "material"}']:
+            self.assertIn(needle, crash_py)
+        control_py = (WEB.parent / "mod_control.py").read_text(encoding="utf-8")
+        for needle in ["def disable_selected(self, core, mod_ids", "core.apply_selection(selected, flag_on=set(), flag_off=flag_off)"]:
+            self.assertIn(needle, control_py)
+
+    def test_manual_downloader_accepts_workshop_page_links_and_reports_resolution(self):
+        for needle in [
+            "http / https 直链或 Steam 工坊链接",
+            "工坊链接会先解析成官方 CDN 文件地址",
+            "提供模组 VPK 直链或工坊链接",
+        ]:
+            self.assertIn(needle, self.html)
+        for needle in [
+            "data.resolved_from_workshop",
+            "已解析 Steam 工坊链接",
+            "job.resolved_from_workshop",
+        ]:
+            self.assertIn(needle, self.js)
+        app_py = (WEB.parent / "app.py").read_text(encoding="utf-8")
+        for needle in ["resolve_download_source(", 'source["url"]', "resolved_from_workshop"]:
+            self.assertIn(needle, app_py)
+        workshop_py = (WEB.parent / "workshop.py").read_text(encoding="utf-8")
+        for needle in ["def resolve_download_source(", "client.lookup(ident)", "file_url"]:
+            self.assertIn(needle, workshop_py)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

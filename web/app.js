@@ -19,6 +19,8 @@
   let currentState = null;
   let lastStateSignature = "";
   let busy = false;
+  let launchBusy = false;
+  let launchCooldownUntil = 0;
   let shutDown = false;
   let toastTimer = null;
   let orgPreview = null;
@@ -33,6 +35,11 @@
   let downloadConcurrency = 2;
   let downloadKnownStatus = new Map();
   let downloadAutoOrganizePending = false;
+  let autoOrganizeEnabled = true;
+  let autoOrganizeSettingBusy = false;
+  let autoOrganizeRunning = false;
+  let autoOrganizeDialogTimer = null;
+  let downloadAutoOrganizeWaitingNotice = false;
   let crashReport = null;
   let crashBusy = false;
   let crashAutoLogs = [];
@@ -134,6 +141,23 @@
     return currentState ? currentState.schemes.find((s) => s.key === key) : null;
   }
 
+  function renderLaunchButton(state) {
+    const button = $("launchBtn");
+    if (!button) return;
+    const running = Boolean(state && state.game_running);
+    const invalidRoot = !state || state.game_root_valid === false;
+    const cooling = Date.now() < launchCooldownUntil;
+    button.disabled = busy || launchBusy || shutDown || cooling || running || invalidRoot;
+    button.classList.toggle("is-launching", launchBusy || cooling);
+    const label = $("launchBtnLabel");
+    if (label) label.textContent = launchBusy ? "正在启动…" : (cooling ? "启动中…" : "启动游戏");
+    button.title = running
+      ? "游戏正在运行，无需重复启动"
+      : invalidRoot
+        ? "当前绑定的游戏目录无效，不能启动"
+        : "通过 Steam 启动《求生之路2》；非 Steam 版本直接启动绑定的 left4dead2.exe";
+  }
+
   function setGameBadge(state) {
     const badge = $("gameBadge");
     badge.classList.remove("pill-muted", "pill-ok", "pill-running", "pill-warn");
@@ -150,6 +174,7 @@
       badge.classList.add("pill-ok");
       $("gameBadgeText").textContent = "环境正常 · 可以切换";
     }
+    renderLaunchButton(state);
   }
 
   function renderStatus(state) {
@@ -576,6 +601,42 @@
       disableBtn.disabled = value || shutDown || (!currentState.active_file_count && !currentState.active_vpk_count);
       renderModManager(currentState);
     }
+    renderLaunchButton(currentState);
+  }
+
+  async function launchGame() {
+    if (launchBusy || busy || shutDown) return;
+    if (!currentState) {
+      showToast("无法启动游戏", "当前还没有读取到游戏目录，请稍后刷新重试。", "error");
+      return;
+    }
+    if (currentState.game_running) {
+      showToast("游戏正在运行", "检测到《求生之路2》已经在运行，不需要重复启动。");
+      renderLaunchButton(currentState);
+      return;
+    }
+    if (currentState.game_root_valid === false) {
+      showToast("无法启动游戏", "当前绑定的游戏目录无效，请先修复或更改游戏目录。", "error");
+      return;
+    }
+    launchBusy = true;
+    renderLaunchButton(currentState);
+    try {
+      const data = await api("/api/game/launch", "POST", {});
+      launchCooldownUntil = Date.now() + 12000;
+      showToast("正在启动游戏", data.message || "已请求启动《求生之路2》，请稍等游戏窗口出现。");
+      window.setTimeout(() => { refresh(false); }, 1800);
+      window.setTimeout(() => { refresh(false); }, 5000);
+      window.setTimeout(() => {
+        launchCooldownUntil = 0;
+        renderLaunchButton(currentState);
+      }, 12000);
+    } catch (error) {
+      showToast("启动失败", error.message || "无法启动《求生之路2》，请检查游戏目录和 Steam。", "error");
+    } finally {
+      launchBusy = false;
+      renderLaunchButton(currentState);
+    }
   }
 
   async function runAction(path, body) {
@@ -588,7 +649,10 @@
       } else {
         await refresh(false);
       }
-      showToast(path === "/api/activate" ? "方案已切换" : "已全部停用", data.message || "操作完成。");
+      const doneTitle = path === "/api/activate"
+        ? "方案已切换"
+        : path === "/api/diagnostics/disable-targets" ? "已关闭报错模组" : "已全部停用";
+      showToast(doneTitle, data.message || "操作完成。");
     } catch (error) {
       showToast("没有执行", error.message || "操作失败。", "error");
       // Re-read actual disk state; if a move was rolled back this shows the true state.
@@ -671,7 +735,7 @@
   }
 
   async function scanOrganizer() {
-    if (orgScanning || busy || shutDown) return;
+    if (orgScanning || autoOrganizeRunning || busy || shutDown) return;
     orgScanning = true;
     orgPreview = null;
     $("orgLoading").hidden = false;
@@ -703,7 +767,12 @@
   }
 
   async function openOrganizer() {
-    if (busy || shutDown) return;
+    if (orgScanning || autoOrganizeRunning || busy || shutDown) return;
+    if (downloadAutoOrganizePending) {
+      downloadAutoOrganizePending = false;
+      downloadAutoOrganizeWaitingNotice = false;
+      window.clearTimeout(autoOrganizeDialogTimer);
+    }
     orgPreview = null;
     $("orgResults").hidden = true;
     $("orgLoading").hidden = false;
@@ -719,7 +788,7 @@
   }
 
   async function applyOrganizer() {
-    if (!orgPreview || !orgPreview.has_changes || orgScanning || busy || shutDown) return;
+    if (!orgPreview || !orgPreview.has_changes || orgScanning || autoOrganizeRunning || busy || shutDown) return;
     if (currentState && currentState.game_running) {
       showToast("游戏正在运行", "请先完全退出游戏再自动整理。", "error");
       return;
@@ -906,15 +975,12 @@
       else if (completed.length > 1) showToast("批量下载完成", `${completed.length} 个任务已完成；可在下载队列逐个查看结果。`);
       if (failed.length) showToast("下载失败", failed.length === 1 ? (failed[0].error || "请检查下载地址后重试。") : `${failed.length} 个任务失败，可在下载队列查看原因。`, "error");
       for (const job of completed) {
-        if (["mod", "workshop", "batch"].includes(job.origin) && String(job.filename || "").toLowerCase().endsWith(".vpk") && downloadInInbox(job)) {
+        if (["manual", "mod", "workshop", "batch"].includes(job.origin) && String(job.filename || "").toLowerCase().endsWith(".vpk") && downloadInInbox(job)) {
           downloadAutoOrganizePending = true;
+          downloadAutoOrganizeWaitingNotice = false;
         }
       }
-      if (downloadAutoOrganizePending && !downloadJobs.some(downloadActive) && !organizeDialog.open) {
-        downloadAutoOrganizePending = false;
-        showToast("模组 VPK 下载完成", "正在打开自动整理预览，请检查冲突结果后再应用。");
-        window.setTimeout(() => { if (!organizeDialog.open) openOrganizer(); }, 450);
-      }
+      if (downloadAutoOrganizePending && !downloadJobs.some(downloadActive)) maybeAutoOrganizeAfterDownload();
     }
     scheduleDownloadPoll(320);
   }
@@ -942,6 +1008,134 @@
     $("storageInboxSummary").textContent = storageInfo.inbox_path || "";
     const norm = (s) => String(s || "").replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
     $("storageResetBtn").disabled = storageWorking || norm(storageInfo.inbox_path) === norm(storageInfo.original_inbox_path);
+  }
+
+  function renderAutoOrganizeSetting() {
+    const toggle = $("autoOrganizeToggle");
+    if (!toggle) return;
+    toggle.checked = autoOrganizeEnabled;
+    toggle.disabled = autoOrganizeSettingBusy || autoOrganizeRunning;
+    const state = $("autoOrganizeState");
+    state.textContent = autoOrganizeRunning ? "正在整理…" : (autoOrganizeEnabled ? "已开启" : "已关闭");
+    state.classList.toggle("is-off", !autoOrganizeEnabled && !autoOrganizeRunning);
+    state.classList.toggle("is-busy", autoOrganizeRunning);
+    $("autoOrganizeHint").textContent = autoOrganizeEnabled
+      ? "已开启：全部下载任务结束后自动整理收件目录里的新 VPK 到方案库，不再弹出预览。整理前会先停用当前方案，完成后请按需重新启用。"
+      : "已关闭：下载完成后只打开整理预览，由你确认后再应用；文件会先留在收件目录。";
+  }
+
+  async function loadAutoOrganizeSetting() {
+    try {
+      const data = await api("/api/storage/settings");
+      storageInfo = data;
+      autoOrganizeEnabled = data.auto_organize !== false;
+    } catch (_) {
+      autoOrganizeEnabled = true;
+    }
+    renderAutoOrganizeSetting();
+  }
+
+  async function changeAutoOrganizeSetting() {
+    const toggle = $("autoOrganizeToggle");
+    if (!toggle || autoOrganizeSettingBusy || autoOrganizeRunning) return;
+    const requested = Boolean(toggle.checked);
+    autoOrganizeSettingBusy = true;
+    toggle.disabled = true;
+    try {
+      const data = await api("/api/auto-organize", "POST", { enabled: requested });
+      autoOrganizeEnabled = data.settings.auto_organize === true;
+      if (storageInfo) storageInfo.auto_organize = autoOrganizeEnabled;
+      showToast(autoOrganizeEnabled ? "自动整理已开启" : "自动整理已关闭",
+        autoOrganizeEnabled ? "全部下载任务结束后会自动整理新模组；整理前会先停用当前方案。" : "下载完成后只打开整理预览，由你确认后再应用。");
+      maybeAutoOrganizeAfterDownload();
+    } catch (error) {
+      showToast("设置失败", error.message || "无法保存自动整理设置。", "error");
+    } finally {
+      autoOrganizeSettingBusy = false;
+      renderAutoOrganizeSetting();
+    }
+  }
+
+  function maybeAutoOrganizeAfterDownload() {
+    if (!downloadAutoOrganizePending || autoOrganizeRunning || autoOrganizeSettingBusy || orgScanning || busy || shutDown) return;
+    if (!currentState || downloadJobs.some(downloadActive)) return;
+    if (document.querySelector("dialog[open]")) return;
+    if (currentState.game_running) {
+      if (!downloadAutoOrganizeWaitingNotice) {
+        downloadAutoOrganizeWaitingNotice = true;
+        showToast("下载完成，等待整理", "游戏正在运行。完全退出游戏后会自动整理待导入的模组。");
+      }
+      return;
+    }
+    if (currentState.blocking) {
+      if (!downloadAutoOrganizeWaitingNotice) {
+        downloadAutoOrganizeWaitingNotice = true;
+        showToast("自动整理等待处理", "当前目录有异常文件，文件已留在待导入目录；处理后会自动整理，也可以手动打开自动整理。");
+      }
+      return;
+    }
+    if (!autoOrganizeEnabled) {
+      downloadAutoOrganizePending = false;
+      downloadAutoOrganizeWaitingNotice = false;
+      showToast("模组 VPK 下载完成", "正在打开自动整理预览，请检查冲突结果后再应用。");
+      window.clearTimeout(autoOrganizeDialogTimer);
+      autoOrganizeDialogTimer = window.setTimeout(() => { if (!organizeDialog.open) openOrganizer(); }, 450);
+      return;
+    }
+    downloadAutoOrganizePending = false;
+    downloadAutoOrganizeWaitingNotice = false;
+    autoOrganizeAfterDownload();
+  }
+
+  async function autoOrganizeAfterDownload() {
+    if (autoOrganizeRunning || orgScanning || busy || shutDown) return;
+    autoOrganizeRunning = true;
+    let locked = false;
+    renderAutoOrganizeSetting();
+    try {
+      const previewData = await api("/api/organize/preview", "POST", {});
+      const preview = previewData.preview || {};
+      if (!preview.has_changes) {
+        showToast("自动整理完成", "方案库已是最新，收件目录中没有需要移动的有效新模组。");
+        return;
+      }
+      if (downloadJobs.some(downloadActive) || busy || !autoOrganizeEnabled || !currentState ||
+          currentState.game_running || currentState.blocking) {
+        downloadAutoOrganizePending = true;
+        return;
+      }
+      setBusy(true);
+      locked = true;
+      const data = await api("/api/organize/apply", "POST", {});
+      if (data.state) {
+        renderState(data.state, true);
+        lastStateSignature = JSON.stringify(data.state);
+      } else {
+        await refresh(false);
+      }
+      await loadConflicts(true);
+      showToast("自动整理完成", data.message || "新模组已自动分类到方案库。");
+    } catch (error) {
+      if (error.code === "GAME_RUNNING") {
+        downloadAutoOrganizePending = true;
+        if (!downloadAutoOrganizeWaitingNotice) {
+          downloadAutoOrganizeWaitingNotice = true;
+          showToast("下载完成，等待整理", "游戏正在运行；完全退出游戏后会自动整理待导入的模组。");
+        }
+      } else if (error.code === "BLOCKED_STATE") {
+        downloadAutoOrganizePending = false;
+        showToast("自动整理未执行", error.message || "请先处理目录异常，再手动打开自动整理。", "error");
+      } else {
+        showToast("自动整理未完成", (error.message || "文件仍留在待导入目录。") + " 可到“自动整理 / 导入”手动处理。", "error");
+      }
+    } finally {
+      if (locked) setBusy(false);
+      autoOrganizeRunning = false;
+      renderAutoOrganizeSetting();
+      if (downloadAutoOrganizePending && !downloadJobs.some(downloadActive)) {
+        window.setTimeout(maybeAutoOrganizeAfterDownload, 800);
+      }
+    }
   }
 
   async function openStorageSettings() {
@@ -1156,7 +1350,7 @@
     if (job.status === "queued") {
       message.textContent = `当前最多同时下载 ${downloadConcurrency} 个任务，前面的任务完成或取消后会自动开始。`;
     } else if (job.status === "completed") {
-      message.textContent = `已保存到：${job.path}${inInbox ? (isVpk ? " · 已放进待导入目录，可以直接自动整理。" : " · 文件在待导入目录；自动整理只接收有效 VPK，压缩包请先解压。") : ""}`;
+      message.textContent = `已保存到：${job.path}${inInbox ? (isVpk ? (autoOrganizeEnabled ? " · 全部下载任务结束后会自动整理到方案库。" : " · 已放进待导入目录，可打开自动整理预览。") : " · 文件在待导入目录；自动整理只接收有效 VPK，压缩包请先解压。") : ""}`;
     } else if (job.status === "error") {
       message.textContent = job.error || "下载失败。";
     } else if (job.status === "cancelled") {
@@ -1188,6 +1382,7 @@
     const data = await api("/api/download/start", "POST", {
       url, directory, filename: filename || null, connections, origin, preview_url: previewUrl || null,
     });
+    if (data.resolved_from_workshop) data.job.resolved_from_workshop = data.resolved_from_workshop;
     return data.job;
   }
 
@@ -1195,7 +1390,11 @@
     rememberDownloadJob(job);
     downloadJobId = job.id;
     renderDownloader();
-    if (job.status === "queued") {
+    if (job.resolved_from_workshop) {
+      const item = job.resolved_from_workshop;
+      showToast("已解析 Steam 工坊链接",
+        `《${item.title || item.id}》将下载 ${downloadDisplayName(job)}${job.status === "queued" ? "（已排队）" : ""}。`);
+    } else if (job.status === "queued") {
       showToast("已加入下载队列", `当前并发已满，排队第 ${job.queue_position || "…"} 位；轮到后会自动开始。`);
     } else {
       showToast("下载已开始", `${downloadDisplayName(job)} 正在下载，可在下载队列查看进度。`);
@@ -1467,13 +1666,20 @@
 
     $("crashRecommendations").innerHTML = report.recommendations.map((plan) => {
       const first = plan.id === report.recommended_id && plan.action !== "none";
-      const targets = plan.targets && plan.targets.length ? `<div class="crash-plan-targets">本次命中嫌疑：${plan.targets.map((m) => `<span>${esc(m.title || m.vpk_filename)}</span>`).join("")}</div>` : "";
+      const targetLabel = plan.target_label || "本次命中嫌疑";
+      const targets = plan.targets && plan.targets.length ? `<div class="crash-plan-targets">${esc(targetLabel)}：${plan.targets.map((m) => `<span>${esc(m.title || m.vpk_filename)}</span>`).join("")}</div>` : "";
       const remain = plan.remaining_risk && plan.remaining_risk.length ? `<div class="crash-plan-remain">注意：仍有 ${esc(plan.remaining_risk.length)} 个嫌疑在通用底座中，这一步不会关闭它们。</div>` : "";
+      const removeCount = Array.isArray(plan.removes) ? plan.removes.length : 0;
+      const cta = plan.action === "activate"
+        ? `只保留通用底座 · 关闭主题 ${removeCount} 个模组 →`
+        : plan.action === "disable_selected"
+          ? `仅关闭这 ${removeCount} 个报错模组 →`
+          : `全部停用当前 ${removeCount} 个模组 →`;
       if (plan.action === "none") return `<div class="crash-plan is-muted"><strong>${esc(plan.title)}</strong><p>${esc(plan.description)}</p></div>`;
       return `<button type="button" class="crash-plan ${first ? "is-recommended" : ""} ${plan.tone === "baseline" ? "is-baseline" : ""}" data-crash-plan="${esc(plan.id)}">
         <div class="crash-plan-head"><strong>${esc(plan.title)}</strong><span class="crash-plan-tag">${first ? "建议先试" : plan.tone === "baseline" ? "基线测试" : "可逆测试"}</span></div>
         <p>${esc(plan.description)}</p>${targets}${remain}
-        <span class="crash-plan-cta">${plan.action === "activate" ? "一键关闭主题并保留通用 →" : "一键全部停用 →"}</span>
+        <span class="crash-plan-cta">${esc(cta)}</span>
       </button>`;
     }).join("");
     $("crashReport").hidden = false;
@@ -1520,15 +1726,18 @@
     if (currentState.game_running) { showToast("游戏正在运行", "请先完全退出游戏，再执行关闭模组的测试。", "error"); return; }
     if (currentState.blocking) { showToast("请先处理异常文件", "当前目录有异常，管理器不会带着异常继续切换。", "error"); return; }
     const isActivate = plan.action === "activate";
-    const targetText = isActivate ? "仅通用底座" : "方案库原文件夹";
+    const isTargeted = plan.action === "disable_selected";
+    const targetText = isActivate ? "仅通用底座" : isTargeted ? "仅指定报错模组" : "方案库原文件夹";
+    const targetIds = Array.isArray(plan.payload && plan.payload.ids) ? plan.payload.ids : [];
     const ok = await askConfirm({
       title: `${plan.title}？`,
       text: `${plan.description} 这是可逆关闭，不会删除或修改模组内容。请确认游戏已经完全退出。`,
       routeHtml: routeHtml(crashReport.config.label, targetText),
-      confirmText: isActivate ? "关闭主题并保留通用" : "全部停用",
+      confirmText: isActivate ? "关闭主题并保留通用" : isTargeted ? `仅关闭 ${targetIds.length} 个报错模组` : "全部停用",
     });
     if (!ok) return;
-    await runAction(isActivate ? "/api/activate" : "/api/disable", plan.payload || {});
+    const endpoint = isActivate ? "/api/activate" : isTargeted ? "/api/diagnostics/disable-targets" : "/api/disable";
+    await runAction(endpoint, plan.payload || {});
     await analyzeCrash(false);
     switchView("crash");
   }
@@ -2779,6 +2988,7 @@
     });
     $("refreshBtn").addEventListener("click", () => refresh(true));
     $("disableBtn").addEventListener("click", requestDisable);
+    $("launchBtn").addEventListener("click", launchGame);
     $("organizeBtn").addEventListener("click", openOrganizer);
     $("downloadBtn").addEventListener("click", openDownloader);
     $("crashBtn").addEventListener("click", openCrashDialog);
@@ -2844,6 +3054,7 @@
     });
     $("storageSettingsOpen").addEventListener("click", openStorageSettings);
     $("dlStorageSettings").addEventListener("click", openStorageSettings);
+    $("autoOrganizeToggle").addEventListener("change", changeAutoOrganizeSetting);
     $("rebindGameBtn").addEventListener("click", openRebindDialog);
     $("rebindClose").addEventListener("click", () => rebindDialog.close());
     $("rebindCancel").addEventListener("click", () => rebindDialog.close());
@@ -3112,6 +3323,7 @@
       if (sig !== lastStateSignature) {
         renderState(data.state, true);
       }
+      maybeAutoOrganizeAfterDownload();
     } catch (_) { /* a failed poll must not disturb an open dialog */ }
   }
 
@@ -3123,8 +3335,14 @@
     (initialHash !== "schemes" && Boolean(VIEW_IDS[initialHash]));
   if (!hasDeepLink) switchView("schemes");
   refresh(false);
+  loadAutoOrganizeSetting();
   refreshDownloadQueue(false);
   loadConflicts();
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) return;
+    refreshDownloadQueue(true);
+    maybeAutoOrganizeAfterDownload();
+  });
   if (initialQuery.get("organizer") === "1") {
     window.setTimeout(openOrganizer, 350);
   }

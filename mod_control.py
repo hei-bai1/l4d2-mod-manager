@@ -98,6 +98,40 @@ class ModControl:
     def _state_rows(state: dict) -> dict[str, dict]:
         return {m["id"]: m for scheme in state.get("schemes", []) for m in scheme.get("mods", [])}
 
+    def disable_selected(self, core, mod_ids: list[str]) -> dict:
+        """Disable exactly the requested active mods, leaving every other file alone."""
+        ids = [str(m) for m in mod_ids if str(m)]
+        if not ids:
+            raise ManagerError("缺少要停用的报错模组列表。", "BAD_REQUEST")
+        with core.lock:
+            state = core.scan()
+            if state["game_running"]:
+                raise ManagerError("检测到《求生之路2》正在运行，请先完全退出游戏再调整模组。", "GAME_RUNNING")
+            if state["blocking"]:
+                raise ManagerError(core._blocking_message(state), "BLOCKED_STATE")
+            rows = self._state_rows(state)
+            unknown = set(ids) - set(rows)
+            if unknown:
+                raise ManagerError(f"未知模组：{'、'.join(sorted(unknown))}", "UNKNOWN_MOD")
+            active_physical = {i for i, r in rows.items() if r.get("active")}
+            targets = set(ids) & active_physical
+            if not targets:
+                return {"ok": True, "message": "这些模组都已处于停用状态，无需重复操作。",
+                        "state": state, "changed": False, "disabled": []}
+            selected = active_physical - targets
+            flag_off = {rows[i]["vpk_filename"] for i in targets} | {
+                r["vpk_filename"] for i, r in rows.items()
+                if i not in targets and not r.get("game_enabled", r.get("active", False))
+            }
+            result = core.apply_selection(selected, flag_on=set(), flag_off=flag_off)
+            disabled = [{"id": i, "title": rows[i]["title"]} for i in sorted(targets)]
+            names = "、".join(f"「{rows[i]['title']}」" for i in sorted(targets)[:5])
+            more = f" 等 {len(targets)} 个" if len(targets) > 5 else ""
+            result["message"] = f"已仅停用 {len(disabled)} 个报错模组：{names}{more}。{result.get('message', '')}"
+            result["changed"] = True
+            result["disabled"] = disabled
+            return result
+
     def set_enabled(self, core, mod_id: str, enabled: bool, replace_conflicts: bool = False,
                     force_conflicts: bool = False) -> dict:
         if replace_conflicts and force_conflicts:

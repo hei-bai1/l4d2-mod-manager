@@ -14,7 +14,10 @@ from urllib.parse import parse_qs, urlparse
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from workshop import WorkshopClient, WorkshopError, normalize_detail, parse_workshop_page, parse_workshop_ref  # noqa: E402
+from workshop import (  # noqa: E402
+    WorkshopClient, WorkshopError, normalize_detail, parse_workshop_page, parse_workshop_ref,
+    resolve_download_source,
+)
 
 
 def detail(ident: str, **overrides):
@@ -118,6 +121,44 @@ class WorkshopTests(unittest.TestCase):
         for bad in ("", "abc", "https://example.com/?id=123456", "https://steamcommunity.com/sharedfiles/filedetails/?id=abc", "javascript:alert(1)"):
             with self.assertRaises(WorkshopError):
                 parse_workshop_ref(bad)
+
+    def test_download_source_resolves_workshop_page_but_passes_direct_urls_through(self):
+        class FakeClient:
+            def __init__(self):
+                self.calls = []
+            def lookup(self, ident):
+                self.calls.append(ident)
+                return {"item": {
+                    "id": ident, "title": "The Arrival", "filename": "arrival.vpk",
+                    "file_url": "https://cdn.steamusercontent.com/ugc/123/file/",
+                    "preview_url": "https://images.steamusercontent.com/ugc/123/preview.jpg",
+                    "downloadable": True,
+                }}
+        client = FakeClient()
+        resolved = resolve_download_source(
+            "https://steamcommunity.com/sharedfiles/filedetails/?id=3152168449", client)
+        self.assertEqual(client.calls, ["3152168449"])
+        self.assertEqual(resolved["url"], "https://cdn.steamusercontent.com/ugc/123/file/")
+        self.assertEqual(resolved["filename"], "arrival.vpk")
+        self.assertEqual(resolved["preview_url"], "https://images.steamusercontent.com/ugc/123/preview.jpg")
+        self.assertEqual(resolved["resolved_from_workshop"]["title"], "The Arrival")
+        custom = resolve_download_source(
+            "https://steamcommunity.com/sharedfiles/filedetails/?id=3152168449", client,
+            filename="my.vpk", preview_url="https://images.steamusercontent.com/ugc/custom/")
+        self.assertEqual(custom["filename"], "my.vpk")
+        self.assertEqual(custom["preview_url"], "https://images.steamusercontent.com/ugc/custom/")
+        direct_client = FakeClient()
+        direct = resolve_download_source("https://example.com/mod.vpk", direct_client, filename="mod.vpk")
+        self.assertEqual(direct["url"], "https://example.com/mod.vpk")
+        self.assertEqual(direct["filename"], "mod.vpk")
+        self.assertIsNone(direct["resolved_from_workshop"])
+        self.assertEqual(direct_client.calls, [])
+        class NoFileClient:
+            def lookup(self, ident):
+                return {"item": {"id": ident, "downloadable": False, "file_url": ""}}
+        with self.assertRaises(WorkshopError) as missing:
+            resolve_download_source("https://steamcommunity.com/sharedfiles/filedetails/?id=3152168449", NoFileClient())
+        self.assertEqual(missing.exception.code, "WORKSHOP_UNAVAILABLE")
 
     def test_normalizer_requires_l4d2_and_trusted_https_file_url(self):
         item = normalize_detail(detail("333333333", title=" <b>Steam title</b> ", short_description="<p>Hello&amp;world</p>"))

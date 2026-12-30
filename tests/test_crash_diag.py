@@ -114,6 +114,15 @@ class CrashDiagnosticsTests(unittest.TestCase):
         self.assertTrue(any("启用状态不一致" in w for w in report["warnings"]))
         self.assertEqual([r["id"] for r in report["recommendations"]], ["base_only", "all_off"])
 
+    def test_disable_recommendations_carry_exact_remove_counts_for_buttons(self):
+        report = self.diag.diagnose(make_state(), "")
+        plans = {plan["id"]: plan for plan in report["recommendations"]}
+        self.assertEqual(len(plans["base_only"]["removes"]), 2)
+        self.assertEqual(len(plans["all_off"]["removes"]), 4)
+        self.assertEqual({m["id"] for m in plans["base_only"]["removes"]}, {"a-model", "a-map"})
+        self.assertEqual({m["id"] for m in plans["all_off"]["removes"]},
+                         {"u-particles", "u-ak47", "a-model", "a-map"})
+
     def test_named_mod_is_strong_evidence(self):
         report = self.diag.diagnose(make_state(), "Failed to load addon: a-model.vpk (missing material)")
         self.assertEqual(report["evidence"]["quality"], "strong")
@@ -179,6 +188,18 @@ class CrashDiagnosticsTests(unittest.TestCase):
         self.assertEqual([s["confidence"] for s in ev["suspects"]], ["strong", "material"])
         self.assertIn("材质路径", ev["summary"])
         self.assertIn("E_OUTOFMEMORY", ev["matched"])
+        plan = next(p for p in report["recommendations"] if p["id"] == "disable_suspects")
+        self.assertEqual(plan["action"], "disable_selected")
+        self.assertEqual(plan["payload"]["ids"], ["u-particles", "a-model"])
+        self.assertEqual([m["id"] for m in plan["removes"]], ["u-particles", "a-model"])
+        self.assertEqual(report["recommended_id"], "disable_suspects")
+
+    def test_heuristic_only_evidence_does_not_invent_targeted_error_mod_plan(self):
+        report = self.diag.diagnose(make_state(), "ED_Alloc: no free edicts")
+        self.assertNotIn("disable_suspects", [p["id"] for p in report["recommendations"]])
+        self.assertTrue(report["evidence"]["suspects"])
+        self.assertTrue(all(s["confidence"] == "heuristic" for s in report["evidence"]["suspects"]))
+        self.assertNotEqual(report["recommended_id"], "disable_suspects")
 
     def test_large_console_log_keeps_fatal_tail_for_auto_analysis(self):
         game_log = self.game / "left4dead2" / "console.log"

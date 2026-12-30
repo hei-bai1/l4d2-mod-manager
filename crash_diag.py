@@ -910,6 +910,27 @@ class CrashDiagnostics:
         suspects = evidence.get("suspects", [])
         suspect_ids = {s["id"] for s in suspects}
         recommendations = []
+        concrete_mods = [
+            {"id": s["id"], "title": s.get("title", ""), "vpk_filename": s.get("vpk_filename", "")}
+            for s in suspects if s.get("confidence") in {"strong", "material"}
+        ]
+        if concrete_mods:
+            recommendations.append({
+                "id": "disable_suspects",
+                "title": f"仅关闭本次报错模组（{len(concrete_mods)} 个）",
+                "action": "disable_selected",
+                "payload": {"ids": [m["id"] for m in concrete_mods]},
+                "tone": "primary",
+                "removes": concrete_mods,
+                "targets": concrete_mods,
+                "target_label": "将关闭的报错模组",
+                "description": (
+                    f"只停用日志已直接点名或材质路径命中的 {len(concrete_mods)} 个活跃模组，"
+                    f"其余仍在 addons 的模组保持不动；不包含仅按资源类型排序的“仅嫌疑”项。"
+                    f"请完全退出游戏后再执行；停用后先测试这几个模组的变化。"
+                    f"如果仍闪退，再使用“全部停用”做干净基线。"
+                ),
+            })
         active_theme = state.get("active_key") if state.get("mode") == "active" and state.get("active_key") and state.get("active_key") != state.get("base_key") else None
         if active_theme:
             theme = next((s for s in state.get("schemes", []) if s.get("key") == active_theme), None)

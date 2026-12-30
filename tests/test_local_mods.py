@@ -84,6 +84,26 @@ class LocalModsTests(unittest.TestCase):
             self.assertEqual(invalid.exception.code, "BAD_CONCURRENCY")
         self.assertEqual(self.settings.get()["download_concurrency"], 3)
 
+    def test_auto_organize_setting_defaults_on_persists_and_validates(self):
+        self.assertTrue(self.settings.get()["auto_organize"])
+        saved = self.settings.set_auto_organize(False)
+        self.assertFalse(saved["auto_organize"])
+        reloaded = StorageSettings(self.manager, self.catalog, self.manager / "storage_settings.json")
+        self.assertFalse(reloaded.get()["auto_organize"])
+        # Saving another setting must keep the auto-organize choice.
+        self.settings.save(search_dirs=[str(self.source)])
+        self.assertFalse(self.settings.get()["auto_organize"])
+        for bad in (0, 1, "yes", None, []):
+            with self.assertRaises(StorageError) as invalid:
+                self.settings.set_auto_organize(bad)
+            self.assertEqual(invalid.exception.code, "BAD_REQUEST")
+        self.assertFalse(self.settings.get()["auto_organize"])
+        # Existing settings files from older versions had no key: default on.
+        (self.manager / "storage_settings.json").write_text(
+            json.dumps({"schema": 1, "download_concurrency": 2}), encoding="utf-8")
+        legacy = StorageSettings(self.manager, self.catalog, self.manager / "storage_settings.json")
+        self.assertTrue(legacy.get()["auto_organize"])
+
     def test_scan_is_read_only_recursive_and_excludes_managed_roots(self):
         self.settings.save(search_dirs=[str(self.source), str(self.library), str(self.source / "nested")])
         finder = LocalModFinder(self.settings, self.catalog, self.manager)

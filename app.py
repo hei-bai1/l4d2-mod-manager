@@ -22,6 +22,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from auto_organize import LibraryOrganizer
 from crash_diag import CrashDiagnostics
 from downloader import DownloadError, DownloadManager
+from game_launcher import GameLaunchError, launch_game
 from game_paths import inspect_game_root
 from local_mods import LocalModFinder, StorageError, StorageSettings
 from mod_delete import ModDeleter
@@ -29,7 +30,7 @@ from mod_details import ModInspector
 from first_run import SetupError, create_initial_catalog, detect_l4d2, rebind_catalog
 from manager_core import ManagerError, ModManagerCore, default_game_running
 from mod_control import ModControl
-from workshop import WorkshopClient, WorkshopError
+from workshop import WorkshopClient, WorkshopError, resolve_download_source
 
 HERE = Path(__file__).resolve().parent
 WEB = HERE / "web"
@@ -85,7 +86,7 @@ def load_or_create_token() -> str:
 
 TOKEN = load_or_create_token()
 SERVER: ThreadingHTTPServer | None = None
-APP_VERSION = "2.13.10"
+APP_VERSION = "2.13.15"
 RUNTIME_READY = load_runtime()
 
 
@@ -265,6 +266,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(404, {"ok": False, "error": "页面不存在"})
         except ManagerError as exc:
             self.send_json(409, {"ok": False, "error": exc.message, "code": exc.code, "details": exc.details})
+        except GameLaunchError as exc:
+            self.send_json(409, {"ok": False, "error": exc.message, "code": exc.code})
         except DownloadError as exc:
             self.send_json(409, {"ok": False, "error": str(exc), "code": "DOWNLOAD_ERROR"})
         except WorkshopError as exc:
@@ -326,6 +329,10 @@ class Handler(BaseHTTPRequestHandler):
                     raise SetupError("请填写 L4D2 游戏根目录。", "BAD_PATH") from exc
                 # Read-only: live path feedback must never initialize or rebind.
                 result = {"ok": True, "check": inspection.as_dict()}
+            elif path == "/api/game/launch":
+                if CORE is None:
+                    raise ManagerError("管理器还没有完成首次配置，不能启动游戏。", "SETUP_REQUIRED")
+                result = launch_game(Path(CORE.addons).parent.parent)
             elif path == "/api/setup/initialize":
                 if RUNTIME_READY or CATALOG_PATH.exists():
                     raise SetupError("管理器已经初始化过；不会覆盖现有目录与模组。", "ALREADY_INITIALIZED")
@@ -423,15 +430,23 @@ class Handler(BaseHTTPRequestHandler):
                         msg = "方案库已经是最新，不需要重新整理。"
                     result = {"ok": True, "message": (disabled_note + " " if disabled_note else "") + msg, "state": CORE.scan(), "summary": preview, "disabled_first": disabled_first}
             elif path == "/api/download/start":
-                job = DOWNLOADER.start(
+                source = resolve_download_source(
                     str(body.get("url", "")),
-                    directory=body.get("directory"),
+                    WORKSHOP,
                     filename=body.get("filename"),
-                    connections=body.get("connections", 64),
-                    origin=body.get("origin", "manual"),
                     preview_url=body.get("preview_url"),
                 )
+                job = DOWNLOADER.start(
+                    source["url"],
+                    directory=body.get("directory"),
+                    filename=source["filename"],
+                    connections=body.get("connections", 64),
+                    origin=body.get("origin", "manual"),
+                    preview_url=source["preview_url"],
+                )
                 result = {"ok": True, "job": job}
+                if source["resolved_from_workshop"]:
+                    result["resolved_from_workshop"] = source["resolved_from_workshop"]
             elif path == "/api/download/concurrency":
                 settings = STORAGE.set_download_concurrency(body.get("max_concurrent"))
                 result = {"ok": True, "max_concurrent": DOWNLOADER.set_max_concurrent(settings["download_concurrency"]),
@@ -439,6 +454,11 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/api/download/clear":
                 removed = DOWNLOADER.clear_finished()
                 result = {"ok": True, "removed": removed}
+            elif path == "/api/auto-organize":
+                enabled = body.get("enabled")
+                if not isinstance(enabled, bool):
+                    raise StorageError("缺少 enabled 布尔值。", "BAD_REQUEST")
+                result = {"ok": True, "settings": STORAGE.set_auto_organize(enabled)}
             elif path == "/api/storage/settings":
                 settings = STORAGE.save(
                     inbox_path=body.get("inbox_path") if "inbox_path" in body else None,
@@ -459,6 +479,11 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/api/diagnostics/analyze":
                 result = {"ok": True, "report": CRASH_DIAG.diagnose(CORE.scan(), str(body.get("text", "")), body.get("dump") or None,
                                                                     force_scan=body.get("force") is True)}
+            elif path == "/api/diagnostics/disable-targets":
+                ids = body.get("ids")
+                if not isinstance(ids, list) or not ids:
+                    raise ManagerError("缺少要停用的报错模组列表。", "BAD_REQUEST")
+                result = MOD_CONTROL.disable_selected(CORE, [str(value) for value in ids])
             elif path == "/api/mod/toggle":
                 if not isinstance(body.get("enabled"), bool):
                     raise ManagerError("缺少 enabled 布尔值。", "BAD_REQUEST")

@@ -76,7 +76,8 @@ class StorageSettings:
         self.catalog_path = Path(catalog_path).resolve()
         self.settings_path = Path(settings_path).resolve() if settings_path else self.manager_dir / "storage_settings.json"
         self.lock = threading.RLock()
-        self.stored = {"schema": 1, "local_search_dirs": None, "original_inbox_path": None, "download_concurrency": 2}
+        self.stored = {"schema": 1, "local_search_dirs": None, "original_inbox_path": None,
+                       "download_concurrency": 2, "auto_organize": True}
         try:
             loaded = json.loads(self.settings_path.read_text(encoding="utf-8"))
             if isinstance(loaded, dict) and loaded.get("schema") == 1:
@@ -111,6 +112,9 @@ class StorageSettings:
                 concurrency = self._normalize_download_concurrency(self.stored.get("download_concurrency", 2))
             except StorageError:
                 concurrency = 2
+            auto_organize = self.stored.get("auto_organize", True)
+            if not isinstance(auto_organize, bool):
+                auto_organize = True
             return {
                 "ok": True, "schema": 1,
                 "inbox_path": str(catalog.get("inbox_path", "")),
@@ -120,6 +124,7 @@ class StorageSettings:
                 "local_search_dirs": list(dirs),
                 "default_search_hint": str(Path.home() / "Downloads"),
                 "download_concurrency": concurrency,
+                "auto_organize": auto_organize,
             }
 
     def set_download_concurrency(self, value) -> dict:
@@ -130,6 +135,18 @@ class StorageSettings:
                 _atomic_json(self.settings_path, self.stored)
             except OSError as exc:
                 raise StorageError(f"无法保存下载设置：{exc}", "SETTINGS_SAVE_FAILED") from exc
+            return self.get()
+
+    def set_auto_organize(self, enabled: bool) -> dict:
+        if not isinstance(enabled, bool):
+            raise StorageError("自动整理开关必须是布尔值。", "BAD_REQUEST")
+        with self.lock:
+            self.stored["schema"] = 1
+            self.stored["auto_organize"] = enabled
+            try:
+                _atomic_json(self.settings_path, self.stored)
+            except OSError as exc:
+                raise StorageError(f"无法保存自动整理设置：{exc}", "SETTINGS_SAVE_FAILED") from exc
             return self.get()
 
     def _validate_inbox(self, raw: str, catalog: dict) -> Path:

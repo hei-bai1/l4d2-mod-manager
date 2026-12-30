@@ -169,6 +169,30 @@ def parse_workshop_ref(value: str) -> str:
     raise WorkshopError("请粘贴 L4D2 工坊页面链接（…/sharedfiles/filedetails/?id=数字）或数字 ID。", "BAD_WORKSHOP_REF")
 
 
+def resolve_download_source(value: str, client, filename: str | None = None,
+                            preview_url: str | None = None) -> dict:
+    """Resolve a Workshop page URL to its official CDN file URL, or pass a direct URL through."""
+    raw = str(value or "").strip()
+    try:
+        ident = parse_workshop_ref(raw)
+    except WorkshopError:
+        return {"url": raw, "filename": filename, "preview_url": preview_url, "resolved_from_workshop": None}
+    item = client.lookup(ident)["item"]
+    file_url = str(item.get("file_url") or "")
+    if not item.get("downloadable") or not file_url:
+        raise WorkshopError("这个工坊条目没有可用的公开 file_url，不能直接下载。", "WORKSHOP_UNAVAILABLE")
+    return {
+        "url": file_url,
+        "filename": (str(filename).strip() if filename else "") or item.get("filename") or None,
+        "preview_url": (str(preview_url).strip() if preview_url else "") or item.get("preview_url") or None,
+        "resolved_from_workshop": {
+            "id": str(item.get("id") or ident),
+            "title": str(item.get("title") or ""),
+            "filename": str(item.get("filename") or ""),
+        },
+    }
+
+
 def _int(value, default: int = 0) -> int:
     try:
         return int(str(value))
